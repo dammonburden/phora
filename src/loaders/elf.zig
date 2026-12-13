@@ -285,6 +285,9 @@ const ParseResult = struct {
     }
 
     fn deinit(self: *ParseResult) void {
+        // Each PT_LOAD has a separate section array. Names borrow file
+        // bytes or static strings. A successful transfer empties segments.
+        for (self.segments.items) |seg| self.segments.allocator.free(seg.sections);
         self.segments.deinit();
         self.sections_list.deinit();
         self.symbols.deinit();
@@ -351,7 +354,7 @@ fn parseElf64(allocator: std.mem.Allocator, doc_id: u64, path: []const u8, data:
     const ehdr = readEhdr(data);
 
     var result = ParseResult.init(allocator);
-    errdefer result.deinit();
+    defer result.deinit();
 
     // Determine architecture
     result.arch = if (options.arch) |a| a else switch (ehdr.e_machine) {
@@ -380,10 +383,10 @@ fn parseElf64(allocator: std.mem.Allocator, doc_id: u64, path: []const u8, data:
 
     // Build Document
     var doc = Document.init(allocator, doc_id, path, data);
+    errdefer doc.deinit();
     doc.format = .elf;
     doc.arch = result.arch;
     doc.entry_point = result.entry_point;
-    doc.segments = result.segments.toOwnedSlice() catch return ElfError.OutOfMemory;
 
     // Hardening fields
     doc.is_pie = (ehdr.e_type == ET_DYN);
@@ -391,13 +394,7 @@ fn parseElf64(allocator: std.mem.Allocator, doc_id: u64, path: []const u8, data:
     doc.has_relro = result.has_relro;
     doc.relro_full = result.has_relro and result.has_bind_now;
 
-    // Transfer needed_libs (DT_NEEDED entries) for cross-binary dependency resolution
-    doc.needed_libs = result.needed_libs.toOwnedSlice() catch &.{};
-
-    // Transfer imports
-    for (result.imports.items) |imp| {
-        doc.imports.append(imp) catch return ElfError.OutOfMemory;
-    }
+    std.mem.swap(@TypeOf(doc.imports), &doc.imports, &result.imports);
 
     // Map PLT stub addresses to imports (v7.6.2)
     mapElfPltImports64(data, &ehdr, &doc);
@@ -413,6 +410,8 @@ fn parseElf64(allocator: std.mem.Allocator, doc_id: u64, path: []const u8, data:
         }
     }
 
+    doc.segments = try result.segments.toOwnedSlice();
+    doc.needed_libs = result.needed_libs.toOwnedSlice() catch &.{};
     return doc;
 }
 
@@ -512,7 +511,7 @@ fn getSectionName(shstrtab: ?[]const u8, name_offset: u32) []const u8 {
     if (name_offset >= strtab.len) return "";
 
     const start = strtab[name_offset..];
-    const end = std.mem.indexOfScalar(u8, start, 0) orelse start.len;
+    const end = std.mem.findScalar(u8, start, 0) orelse start.len;
     return start[0..end];
 }
 
@@ -542,13 +541,15 @@ fn parseProgramHeaders(allocator: std.mem.Allocator, data: []const u8, ehdr: *co
 
         // Find sections that fall within this segment's virtual address range
         var sections = std.array_list.Managed(Section).init(allocator);
+        defer sections.deinit();
         for (result.sections_list.items) |sec| {
             if (sec.start >= phdr.p_vaddr and sec.start < phdr.p_vaddr + phdr.p_memsz) {
                 sections.append(sec) catch continue;
             }
         }
 
-        result.segments.append(.{
+        result.segments.ensureUnusedCapacity(1) catch return;
+        result.segments.appendAssumeCapacity(.{
             .name = seg_name,
             .start = phdr.p_vaddr,
             .length = phdr.p_memsz,
@@ -560,7 +561,7 @@ fn parseProgramHeaders(allocator: std.mem.Allocator, data: []const u8, ehdr: *co
                 .write = (phdr.p_flags & PF_W) != 0,
                 .execute = (phdr.p_flags & PF_X) != 0,
             },
-        }) catch return;
+        });
     }
 }
 
@@ -691,7 +692,7 @@ fn getStringTable(data: []const u8, ehdr: *const Elf64_Ehdr, sh_link: u32) ?[]co
 fn getStringFromTable(strtab: []const u8, name_offset: u32) []const u8 {
     if (name_offset >= strtab.len) return "";
     const start = strtab[name_offset..];
-    const end = std.mem.indexOfScalar(u8, start, 0) orelse start.len;
+    const end = std.mem.findScalar(u8, start, 0) orelse start.len;
     return start[0..end];
 }
 
@@ -771,7 +772,7 @@ fn parseElf32(allocator: std.mem.Allocator, doc_id: u64, path: []const u8, data:
     const ehdr = readEhdr32(data);
 
     var result = ParseResult.init(allocator);
-    errdefer result.deinit();
+    defer result.deinit();
 
     // Determine architecture
     result.arch = if (options.arch) |a| a else switch (ehdr.e_machine) {
@@ -805,10 +806,10 @@ fn parseElf32(allocator: std.mem.Allocator, doc_id: u64, path: []const u8, data:
 
     // Build Document
     var doc = Document.init(allocator, doc_id, path, data);
+    errdefer doc.deinit();
     doc.format = .elf;
     doc.arch = result.arch;
     doc.entry_point = result.entry_point;
-    doc.segments = result.segments.toOwnedSlice() catch return ElfError.OutOfMemory;
 
     // Hardening fields
     doc.is_pie = (ehdr.e_type == ET_DYN);
@@ -816,13 +817,7 @@ fn parseElf32(allocator: std.mem.Allocator, doc_id: u64, path: []const u8, data:
     doc.has_relro = result.has_relro;
     doc.relro_full = result.has_relro and result.has_bind_now;
 
-    // Transfer needed_libs (DT_NEEDED entries) for cross-binary dependency resolution
-    doc.needed_libs = result.needed_libs.toOwnedSlice() catch &.{};
-
-    // Transfer imports
-    for (result.imports.items) |imp| {
-        doc.imports.append(imp) catch return ElfError.OutOfMemory;
-    }
+    std.mem.swap(@TypeOf(doc.imports), &doc.imports, &result.imports);
 
     // Map PLT stub addresses to imports (v7.6.2)
     mapElfPltImports32(data, &ehdr, &doc);
@@ -848,6 +843,8 @@ fn parseElf32(allocator: std.mem.Allocator, doc_id: u64, path: []const u8, data:
         }
     }
 
+    doc.segments = try result.segments.toOwnedSlice();
+    doc.needed_libs = result.needed_libs.toOwnedSlice() catch &.{};
     return doc;
 }
 
@@ -973,13 +970,15 @@ fn parseProgramHeaders32(allocator: std.mem.Allocator, data: []const u8, ehdr: *
 
         // Find sections that fall within this segment's virtual address range
         var sections = std.array_list.Managed(Section).init(allocator);
+        defer sections.deinit();
         for (result.sections_list.items) |sec| {
             if (sec.start >= @as(u64, phdr.p_vaddr) and sec.start < @as(u64, phdr.p_vaddr) + @as(u64, phdr.p_memsz)) {
                 sections.append(sec) catch continue;
             }
         }
 
-        result.segments.append(.{
+        result.segments.ensureUnusedCapacity(1) catch return;
+        result.segments.appendAssumeCapacity(.{
             .name = seg_name,
             .start = @as(u64, phdr.p_vaddr),
             .length = @as(u64, phdr.p_memsz),
@@ -991,7 +990,7 @@ fn parseProgramHeaders32(allocator: std.mem.Allocator, data: []const u8, ehdr: *
                 .write = (phdr.p_flags & PF_W) != 0,
                 .execute = (phdr.p_flags & PF_X) != 0,
             },
-        }) catch return;
+        });
     }
 }
 
@@ -1225,7 +1224,7 @@ fn parsePspImports(allocator: std.mem.Allocator, data: []const u8, ehdr: *const 
                     const name_file_off = @as(usize, @intCast(name_ptr - res.addr)) + res.offset;
                     if (name_file_off < data.len) {
                         const start = data[name_file_off..];
-                        const end = std.mem.indexOfScalar(u8, start, 0) orelse start.len;
+                        const end = std.mem.findScalar(u8, start, 0) orelse start.len;
                         if (end > 0) break :blk start[0..end];
                     }
                 }
@@ -1611,4 +1610,88 @@ test "parse rejects big-endian" {
     data[EI_DATA] = ELFDATA2MSB;
     const result = parse(allocator, 1, "/test/be", &data, .{});
     try std.testing.expectError(ElfError.UnsupportedEndianness, result);
+}
+
+/// A single loadable segment with a string table, two symbols and one dependency.
+fn ownershipFixture(comptime wide: bool) [512]u8 {
+    const Header = if (wide) Elf64_Ehdr else Elf32_Ehdr;
+    const Program = if (wide) Elf64_Phdr else Elf32_Phdr;
+    const Sh = if (wide) Elf64_Shdr else Elf32_Shdr;
+    const Sym = if (wide) Elf64_Sym else Elf32_Sym;
+    const Dyn = if (wide) Elf64_Dyn else Elf32_Dyn;
+    const put = struct {
+        fn field(buf: []u8, comptime T: type, comptime name: []const u8, value: @FieldType(T, name)) void {
+            const V = @TypeOf(value);
+            std.mem.writeInt(V, buf[@offsetOf(T, name)..][0..@sizeOf(V)], value, .little);
+        }
+    }.field;
+    var data: [512]u8 = @splat(0);
+    data[0..4].* = ELFMAG;
+    data[EI_CLASS] = if (wide) ELFCLASS64 else ELFCLASS32;
+    data[EI_DATA] = ELFDATA2LSB;
+    put(&data, Header, "e_phoff", 64);
+    put(&data, Header, "e_phentsize", @sizeOf(Program));
+    put(&data, Header, "e_phnum", 1);
+    put(&data, Header, "e_shoff", 128);
+    put(&data, Header, "e_shentsize", @sizeOf(Sh));
+    put(&data, Header, "e_shnum", 4);
+    put(data[64..], Program, "p_type", PT_LOAD);
+    put(data[64..], Program, "p_memsz", data.len);
+    const strings = data[128 + @sizeOf(Sh) ..];
+    const symbols = data[128 + 2 * @sizeOf(Sh) ..];
+    const dynamic = data[128 + 3 * @sizeOf(Sh) ..];
+    const names = "\x00demo\x00other\x00libtest.so\x00";
+    put(strings, Sh, "sh_type", SHT_STRTAB);
+    put(strings, Sh, "sh_offset", 384);
+    put(strings, Sh, "sh_size", names.len);
+    @memcpy(data[384..][0..names.len], names);
+    put(symbols, Sh, "sh_type", SHT_DYNSYM);
+    put(symbols, Sh, "sh_link", 1);
+    put(symbols, Sh, "sh_offset", 416);
+    put(symbols, Sh, "sh_size", 2 * @sizeOf(Sym));
+    put(symbols, Sh, "sh_entsize", @sizeOf(Sym));
+    put(data[416..], Sym, "st_name", 1);
+    put(data[416..], Sym, "st_info", STT_FUNC);
+    put(data[416..], Sym, "st_shndx", 1);
+    put(data[416..], Sym, "st_size", 4);
+    put(data[416 + @sizeOf(Sym) ..], Sym, "st_name", 6);
+    put(data[416 + @sizeOf(Sym) ..], Sym, "st_info", STT_FUNC);
+    put(dynamic, Sh, "sh_type", SHT_DYNAMIC);
+    put(dynamic, Sh, "sh_link", 1);
+    put(dynamic, Sh, "sh_offset", 480);
+    put(dynamic, Sh, "sh_size", @sizeOf(Dyn));
+    put(dynamic, Sh, "sh_entsize", @sizeOf(Dyn));
+    put(data[480..], Dyn, "d_tag", DT_NEEDED);
+    put(data[480..], Dyn, "d_val", 12);
+    return data;
+}
+
+test "ELF parser releases temporary arrays on success and allocation failure" {
+    const t = std.testing;
+    inline for (.{ false, true }) |wide| {
+        const bytes = ownershipFixture(wide);
+        // Some optional ELF records are best effort. Check the returned
+        // document and the error path even when a failed allocation is tolerated.
+        var index: usize = 0;
+        while (true) : (index += 1) {
+            var tracked = t.FailingAllocator.init(t.allocator, .{ .fail_index = index, .resize_fail_index = 0 });
+            const a = tracked.allocator();
+            if (parse(a, 1, "ownership", &bytes, .{})) |parsed| {
+                var doc = parsed;
+                defer {
+                    for (doc.segments) |seg| a.free(seg.sections);
+                    a.free(doc.segments);
+                    doc.deinit();
+                }
+                if (!tracked.has_induced_failure) {
+                    try t.expectEqual(3, doc.segments[0].sections.len);
+                    try t.expectEqualStrings("demo", doc.procedures.items[0].name.?);
+                    try t.expectEqualStrings("other", doc.imports.items[0].name);
+                    try t.expectEqualStrings("libtest.so", doc.needed_libs[0]);
+                }
+            } else |err| try t.expectEqual(error.OutOfMemory, err);
+            try t.expectEqual(tracked.allocated_bytes, tracked.freed_bytes);
+            if (!tracked.has_induced_failure) break;
+        }
+    }
 }

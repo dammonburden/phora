@@ -215,7 +215,7 @@ pub fn loadImage(allocator: std.mem.Allocator, io: std.Io, image_name: []const u
         var path_buf: [1024]u8 = undefined;
         const n = file.readPositionalAll(io, &path_buf, info.pathFileOffset) catch 0;
         if (n == 0) continue;
-        const path_end = std.mem.indexOfScalar(u8, path_buf[0..n], 0) orelse continue;
+        const path_end = std.mem.findScalar(u8, path_buf[0..n], 0) orelse continue;
         const path = path_buf[0..path_end];
 
         if (matchesImageName(path, image_name)) {
@@ -697,7 +697,7 @@ pub fn loadImage(allocator: std.mem.Allocator, io: std.Io, image_name: []const u
         std.mem.writeInt(u32, out[c.field_lc_offset..][0..4], new32, .little);
     }
 
-    const synth_path = std.fmt.allocPrint(allocator, "dyld_shared_cache:{s}", .{image_name}) catch
+    const synth_path = allocator.print("dyld_shared_cache:{s}", .{image_name}) catch
         return DyldCacheError.OutOfMemory;
     return .{ .path = synth_path, .data = out };
 }
@@ -717,7 +717,7 @@ fn matchesImageName(image_path: []const u8, requested: []const u8) bool {
     // Exact full-path match.
     if (std.mem.eql(u8, image_path, requested)) return true;
     // Basename match.
-    if (std.mem.lastIndexOfScalar(u8, image_path, '/')) |slash| {
+    if (std.mem.findScalarLast(u8, image_path, '/')) |slash| {
         const basename = image_path[slash + 1 ..];
         if (std.mem.eql(u8, basename, requested)) return true;
     }
@@ -728,8 +728,8 @@ fn matchesImageName(image_path: []const u8, requested: []const u8) bool {
     // framework token so only exact path components match.
     var fw_buf: [256]u8 = undefined;
     if (requested.len + 13 < fw_buf.len) {
-        const fw = std.fmt.bufPrint(&fw_buf, "/{s}.framework", .{requested}) catch return false;
-        if (std.mem.indexOf(u8, image_path, fw) != null and std.mem.endsWith(u8, image_path, requested)) {
+        const fw = std.mem.print(&fw_buf, "/{s}.framework", .{requested}) catch return false;
+        if (std.mem.find(u8, image_path, fw) != null and std.mem.endsWith(u8, image_path, requested)) {
             return true;
         }
     }

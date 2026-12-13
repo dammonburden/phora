@@ -105,14 +105,14 @@ test "arithmetic metadata explicitly reads current before-state sources and flag
     var output = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer output.deinit();
     try writeJsonMember(&output.writer, 0x0b0b0dab);
-    try std.testing.expect(std.mem.indexOf(u8, output.written(), "\"source_read_phase\":\"before_destination_update\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output.written(), "\"source_state\":\"current_instruction_register_values\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output.written(), "\"right_source\":{\"kind\":\"gpr\",\"index\":11,\"width_bits\":32}") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output.written(), "\"destination\":{\"kind\":\"gpr\",\"index\":11,\"width_bits\":32}") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output.written(), "\"flags_written\":false") != null);
+    try std.testing.expect(std.mem.find(u8, output.written(), "\"source_read_phase\":\"before_destination_update\"") != null);
+    try std.testing.expect(std.mem.find(u8, output.written(), "\"source_state\":\"current_instruction_register_values\"") != null);
+    try std.testing.expect(std.mem.find(u8, output.written(), "\"right_source\":{\"kind\":\"gpr\",\"index\":11,\"width_bits\":32}") != null);
+    try std.testing.expect(std.mem.find(u8, output.written(), "\"destination\":{\"kind\":\"gpr\",\"index\":11,\"width_bits\":32}") != null);
+    try std.testing.expect(std.mem.find(u8, output.written(), "\"flags_written\":false") != null);
     const len = output.written().len;
     try writeJsonMember(&output.writer, 0x0bc00000);
     try std.testing.expectEqual(len, output.written().len);
     try writeJsonMember(&output.writer, 0xab841c62);
-    try std.testing.expect(std.mem.indexOf(u8, output.written(), "\"flags_written\":true,\"flags\":\"NZCV\"") != null);
+    try std.testing.expect(std.mem.find(u8, output.written(), "\"flags_written\":true,\"flags\":\"NZCV\"") != null);
 }

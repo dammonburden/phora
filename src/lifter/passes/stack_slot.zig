@@ -99,7 +99,7 @@ fn maybeRewrite(
         return slot_names.items[idx];
     }
     const idx: u32 = @intCast(slot_names.items.len);
-    const name = try std.fmt.allocPrint(allocator, "stack_{d}", .{idx});
+    const name = try allocator.print("stack_{d}", .{idx});
     try slot_names.append(name);
     try slot_map.put(offset, idx);
     return name;

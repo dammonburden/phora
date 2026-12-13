@@ -7,7 +7,7 @@
 
 Phora is an MCP-native binary analysis engine for agentic reverse engineering. It loads binaries, builds memory maps, extracts procedures, strings, imports, xrefs, and control-flow evidence, then exposes that evidence through bounded tool calls designed for LLM workflows. Instead of dumping an entire binary into context, Phora helps agents plan, divide, inspect, prove, and resume analysis.
 
-This is an early public source snapshot. It is useful for review, experimentation, and MCP integration work, but it is not a polished public release yet.
+The [7.18.0 release notes](RELEASE.md) cover parallel loading, mapped previews, background indexing and faster repeat queries. Phora is a public preview.
 
 Phora is released under CC0 1.0 Universal. No rights are reserved. You may copy, modify, distribute, and use it for any purpose, including commercial use, without asking permission.
 
@@ -59,12 +59,20 @@ flowchart TD
 
 ## Build
 
-The [latest packaged release](https://github.com/dammonburden/phora/releases/latest) provides a macOS ARM64 executable and SHA-256 checksums. See the release notes for the tested platform and build details.
+The [latest packaged release](https://github.com/dammonburden/phora/releases/latest) provides a macOS ARM64 executable and SHA-256 checksums. The 7.18.0 package targets Apple M1 and macOS 15.0. Testing used an M4 running macOS 27.2.1.
 
-Source builds currently use macOS host tools (`strip` and `stat`). Requires Zig 0.17.0.
+From the extracted macOS ARM64 release folder, run `./phora version` to confirm the version or `./phora serve --stdio` to start the server. Point your MCP client at the extracted executable.
+
+Build on macOS with [Zig 0.17.1](https://ziglang.org/download/) and the standard shell tools that ship with macOS. Phora uses native Zig code and the Zig standard library. The executable needs no package install, GPU service or persistent cache directory.
 
 ```sh
 zig build
+```
+
+To build with the release target and a separate cache, use the command below. A fresh cache also helps if Zig reports `NotLibStub` for `phora_zcu.o` when building inside Downloads.
+
+```sh
+zig build -Dtarget=aarch64-macos.15.0 -Dcpu=apple_m1 -j2 --cache-dir "$(mktemp -d)"
 ```
 
 The release build is configured for a 2 MiB binary budget.
@@ -79,9 +87,33 @@ zig build verify
 
 Some integration tests inspect host-system binaries and may skip when expected local files are unavailable.
 
+## Loading a batch or preview
+
+Send these argument objects to the MCP tool `load_binary`. Use local files that you have permission to inspect.
+
+| Goal | Arguments |
+| --- | --- |
+| Index a batch | `{"path":["/bin/ls","/bin/echo"]}` |
+| Open a file for metadata and byte reads | `{"path":"/bin/ls","options":{"analysis":false}}` |
+| Return a preview and index in the background | `{"path":"/bin/ls","options":{"background":true}}` |
+
+Batch results follow input order. Check each row's `success` flag. Phora schedules each distinct path once and reuses its result for duplicate rows. A batch sends one pair of list-change notifications when it adds documents, including successful members of a partially loaded archive.
+
+Across requests, an unchanged regular file at the same path reuses an open ID when the load options match. The check uses the file's inode, size, modification time and change time. Changing the file, architecture, base, entry point or indexing mode opens another document. Earlier IDs still refer to the original bytes. Use numeric IDs when basenames collide.
+
+A ZIP or APK in a batch has its own nested `result.results` array of member outcomes. Each successful native member has a separate ID. Use the returned IDs directly, since concurrent archive expansion can assign them in different orders. Shared-cache loads and expanded archives do not reuse IDs across requests. Keep batch responses below 500,000 bytes. For very large sets, send several smaller arrays and close the documents you finish using.
+
+**Mapped preview.** With `analysis=false`, the result contains `analysis_status="metadata"` and a document ID for `read_bytes`, `get_segments` and other byte-based work. Counts cover loader metadata only. Load the same file with default options for an indexed document. Close any unused mappings with `close_document`.
+
+**Background indexing.** Set `options.background=true` for one local binary. If the index is ready, the call returns the existing document. Otherwise poll `get_binary_context` with the pending ID until a context or an error arrives. The preview includes `next_call`. The `list_documents` result includes pending and failed jobs. Closing a pending document discards its result when the worker finishes. If no worker is free, retry later. Use a foreground load for archives and shared-cache images.
+
+**Memory and concurrency.** Set `PHORA_LOAD_WORKERS=1` to serialize indexing. By default the process uses up to six workers, limited by the CPU count. On macOS, `PHORA_MAX_RSS_MB` defaults to half of physical RAM. The loader checks the process footprint and estimates the cost of in-flight files. A single file can exceed the estimate. A value of `0` disables the memory check. To see all phase timings on stderr, start the process with `PHORA_TRACE_LOAD=1`. Slow phases still report progress by default.
+
+**Repeat queries.** The tools `get_binary_context` and `get_remake_frontier` reuse completed results on the same open document. The cache recognizes equivalent argument orders and context modes that select the same output. A hit adds `metadata.cache_hit=true`. Each document can retain four results and up to 512 KiB of keys and payloads. Edits invalidate affected entries. Closing the document clears its cache. Use `save_project` and `load_project` to resume work after a restart.
+
 ## Benchmark Harness
 
-The dev-only MCP benchmark harness uses only the Python standard library and talks to Phora through `phora serve --stdio`.
+The benchmark scripts use Python 3.8 or newer and its standard library. They talk to Phora through `phora serve --stdio`. The `zig build verify` step checks output equivalence on a small batch. It sets no performance threshold.
 
 ```sh
 python3 scripts/bench-phora.py --dry-run
@@ -91,7 +123,14 @@ python3 scripts/bench-phora.py --phora ./zig-out/bin/phora --case system-ls-auto
 
 Cases live in `benchmarks/cases.json`. Each case resolves the first available local target, skips cleanly when all target candidates are missing, records JSON validity, latency, MCP/tool errors, and scores expected clues in the returned analysis text.
 
-Run reports are written by default under `benchmark-results/`, which is ignored and should remain untracked.
+The case harness writes local reports under `benchmark-results/`. The throughput harness times an ordered batch, the first and second context requests for each file, and document closure. It rotates the baseline, single-worker and default configurations across fresh stdio sessions. With no paths it uses six small system tools. Use larger representative inputs for a useful speed comparison.
+
+```sh
+python3 scripts/bench-throughput.py --phora ./zig-out/bin/phora --repeat 3
+python3 scripts/bench-throughput.py --phora ./zig-out/bin/phora --baseline /path/to/old/phora --repeat 5 /bin/ls /usr/bin/sqlite3
+```
+
+`output_equal` compares non-timing result data in order, mapping document IDs to input positions. `response_equal` also compares metadata, so a new cache-hit marker can change it. The optional `--json` report contains local file paths. Keep it outside the public export.
 
 ## MCP
 
@@ -220,12 +259,12 @@ read_bytes doc_id=1 address="0x..." length=256
 
 ## Known Limitations
 
-- Phora is a public preview, not a polished release.
+- Phora is a public preview.
 - Stdio is the recommended MCP transport.
-- HTTP remains experimental until the request-arena leak is resolved.
+- HTTP remains experimental. Both transports release request memory after sending replies.
 - `read_bytes` returns bounded hex/ascii evidence from mapped addresses, not arbitrary memory.
 - Heuristic IR can omit or misrepresent behavior, types, and calling conventions. In `disassemble_range`, use encoding-backed effects only where their status is `modeled`; that view currently models ARM64 move-wide instructions. The separate ARM64 CFG execution view covers the finite subset described above and explicitly marks unsupported effects opaque.
-- Benchmark results are sanity checks, not formal performance claims.
+- Benchmark results depend on the workload, machine and available memory.
 - Analysis depth varies by architecture, format, strippedness, and binary size.
 - Integration tests and benchmarks may skip host-specific binaries.
 
@@ -247,13 +286,13 @@ Benchmark results are written under `benchmark-results/` and are intentionally i
 
 ## Safe Source Export
 
-This working directory contains local reports, generated artifacts, and binary samples that should not be pushed. Use the guarded export path instead:
+Create a source snapshot from the explicit public file list. The audit excludes local MCP settings, reports, binaries, build outputs and caches.
 
 ```sh
-scripts/github-safe-publish.sh
+scripts/github-safe-publish.sh --require-tests
 ```
 
-The default mode creates a sanitized source-only export repository and does not push. Pushing requires an explicit remote, `--push`, and an explicit visibility confirmation flag: `--confirm-public-repo` or `--confirm-private-repo`.
+The local export uses Bash and the Python 3 standard library with no Git operations. It tests the snapshot and checks the public files again. Use this audited snapshot when updating an existing branch. The optional `--push` mode creates a new branch with a generic public identity. It requires an explicit remote and either `--confirm-public-repo` or `--confirm-private-repo`.
 
 Export tests reuse a persistent Zig global cache while keeping each export's local cache and install prefix temporary. Set `PHORA_EXPORT_ZIG_CACHE_DIR` to choose that cache; otherwise the script honors `ZIG_GLOBAL_CACHE_DIR`, then uses `phora/zig-export` under `XDG_CACHE_HOME`, `~/Library/Caches` on macOS, or `~/.cache` elsewhere. Relative overrides resolve from the directory where the script is invoked. The cache must be outside the source and export trees and is never copied into an export.
 

@@ -31,12 +31,12 @@ test "get_cfg loop evidence survives page split and rebased raw load" {
         try std.testing.expectEqualStrings("derived", ev.object.get("status").?.string);
         try std.testing.expectEqualStrings("unknown", ev.object.get("semantic_completeness").?.string);
         const loop = ev.object.get("loops").?.array.items[0];
-        const header = try std.fmt.allocPrint(a, "0x{x}", .{base + 1});
+        const header = try a.print("0x{x}", .{base + 1});
         try std.testing.expectEqualStrings(header, loop.object.get("header").?.string);
         try std.testing.expectEqual(@as(usize, 1), loop.object.get("members").?.array.items.len);
         try std.testing.expectEqual(@as(i64, 2), loop.object.get("members").?.array.items[0].object.get("instruction_count").?.integer);
         try std.testing.expectEqualStrings(header, later.object.get("loop_evidence").?.object.get("loops").?.array.items[0].object.get("header").?.string);
-        try std.testing.expect(std.mem.indexOf(u8, ev.object.get("note").?.string, "Every traversal executes header instructions") != null);
+        try std.testing.expect(std.mem.find(u8, ev.object.get("note").?.string, "Every traversal executes header instructions") != null);
         _ = try call(ctx, "close_document", .{ .doc_id = iteration + 1 });
     }
     var large: [1027]u8 = undefined;

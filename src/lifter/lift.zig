@@ -128,7 +128,7 @@ pub fn liftProcedureForArch(
                     stmt.op = try allocator.dupe(u8, inst.mnemonic);
                     stmt.src = try allocator.dupe(u8, inst.operands);
                     if (parseBranchTarget(inst.operands)) |target| {
-                        stmt.target = try std.fmt.allocPrint(allocator, "0x{x}", .{target});
+                        stmt.target = try allocator.print("0x{x}", .{target});
                     }
                 }
                 try statements.append(stmt);
@@ -181,7 +181,7 @@ fn liftInstruction(
     // moved by a later addInstruction call. IRStatement fields built from
     // this slice via the various direct-use paths (catch fallbacks, parsing
     // helpers that return the input on failure) would dangle once the
-    // bucket moves; the renderer would SIGSEGV in std.mem.indexOfScalar.
+    // bucket moves; the renderer would SIGSEGV in std.mem.findScalar.
     // splitOperands also dupes its tokens via the same allocator.
     const inst_operands = try allocator.dupe(u8, inst.operands);
     const mnemonic = inst.mnemonic;
@@ -196,14 +196,14 @@ fn liftInstruction(
     // writeback of its base, or flag/extension effects omitted by the handlers.
     // Keep these instructions intact until a complete model is available.
     if (eqlIgnoreCase(mnemonic, "ldp") or eqlIgnoreCase(mnemonic, "stp") or
-        std.mem.indexOfScalar(u8, inst_operands, '!') != null or
-        (std.mem.indexOf(u8, inst_operands, "],") != null and
-            (std.mem.indexOfScalar(u8, inst_operands, ',') orelse inst_operands.len) < (std.mem.indexOfScalar(u8, inst_operands, '[') orelse 0)) or
-        std.mem.indexOf(u8, inst_operands, ", lsl ") != null or
-        std.mem.indexOf(u8, inst_operands, ", lsr ") != null or
-        std.mem.indexOf(u8, inst_operands, ", asr ") != null or
-        std.mem.indexOf(u8, inst_operands, ", uxt") != null or
-        std.mem.indexOf(u8, inst_operands, ", sxt") != null)
+        std.mem.findScalar(u8, inst_operands, '!') != null or
+        (std.mem.find(u8, inst_operands, "],") != null and
+            (std.mem.findScalar(u8, inst_operands, ',') orelse inst_operands.len) < (std.mem.findScalar(u8, inst_operands, '[') orelse 0)) or
+        std.mem.find(u8, inst_operands, ", lsl ") != null or
+        std.mem.find(u8, inst_operands, ", lsr ") != null or
+        std.mem.find(u8, inst_operands, ", asr ") != null or
+        std.mem.find(u8, inst_operands, ", uxt") != null or
+        std.mem.find(u8, inst_operands, ", sxt") != null)
     {
         return ir.opaqueInstruction(inst.address, mnemonic, inst_operands);
     }
@@ -221,11 +221,11 @@ fn liftInstruction(
     if (eqlIgnoreCase(mnemonic, "mov")) {
         const parts = splitOperands(allocator, inst_operands);
         if (parts.dest != null and parts.src1 != null) {
-            if (std.mem.indexOfScalar(u8, parts.dest.?, '[') != null) {
+            if (std.mem.findScalar(u8, parts.dest.?, '[') != null) {
                 return ir.store(inst.address, parts.dest.?, resolveOperand(parts.src1.?, db));
             }
             try trackVariable(seen_regs, variables, parts.dest.?);
-            if (std.mem.indexOfScalar(u8, parts.src1.?, '[') != null) {
+            if (std.mem.findScalar(u8, parts.src1.?, '[') != null) {
                 return ir.load(inst.address, regVar(parts.dest.?), parts.src1.?);
             }
             return ir.assign(inst.address, regVar(parts.dest.?), resolveOperand(parts.src1.?, db));
@@ -239,7 +239,7 @@ fn liftInstruction(
         const parts = splitOperands(allocator, inst_operands);
         if (parts.dest != null and parts.src1 != null) {
             try trackVariable(seen_regs, variables, parts.dest.?);
-            if (std.mem.indexOfScalar(u8, parts.dest.?, '[') != null) return ir.opaqueInstruction(inst.address, mnemonic, inst_operands);
+            if (std.mem.findScalar(u8, parts.dest.?, '[') != null) return ir.opaqueInstruction(inst.address, mnemonic, inst_operands);
             const op = if (eqlIgnoreCase(mnemonic, "add") or eqlIgnoreCase(mnemonic, "addu")) "+" else "-";
             const src_expr = if (parts.src2) |s2|
                 formatBinaryOp(allocator, regVar(parts.src1.?), op, resolveOperand(s2, db))
@@ -302,7 +302,7 @@ fn liftInstruction(
                 "^"
             else
                 "~|"; // nor
-            if (std.mem.indexOfScalar(u8, parts.dest.?, '[') != null) return ir.opaqueInstruction(inst.address, mnemonic, inst_operands);
+            if (std.mem.findScalar(u8, parts.dest.?, '[') != null) return ir.opaqueInstruction(inst.address, mnemonic, inst_operands);
             const src_expr = if (parts.src2) |s2|
                 formatBinaryOp(allocator, regVar(parts.src1.?), op, resolveOperand(s2, db))
             else if (eqlIgnoreCase(mnemonic, "xor") and eqlIgnoreCase(parts.dest.?, parts.src1.?))
@@ -401,7 +401,7 @@ fn liftInstruction(
         if (parts.dest != null and parts.src1 != null) {
             try trackVariable(seen_regs, variables, parts.dest.?);
             const func = if (eqlIgnoreCase(mnemonic, "clz")) "clz" else "clo";
-            const src_expr = std.fmt.allocPrint(allocator, "{s}({s})", .{ func, regVar(parts.src1.?) }) catch inst_operands;
+            const src_expr = allocator.print("{s}({s})", .{ func, regVar(parts.src1.?) }) catch inst_operands;
             return ir.assign(inst.address, regVar(parts.dest.?), src_expr);
         }
     }
@@ -838,11 +838,11 @@ fn liftInstruction(
         const parts = splitOperands(allocator, inst_operands);
         if (parts.dest != null and parts.src1 != null) {
             // If dest contains '[' → store
-            if (std.mem.indexOf(u8, parts.dest.?, "[") != null) {
+            if (std.mem.find(u8, parts.dest.?, "[") != null) {
                 return ir.store(inst.address, parts.dest.?, regVar(parts.src1.?));
             }
             // If src contains '[' → load
-            if (std.mem.indexOf(u8, parts.src1.?, "[") != null) {
+            if (std.mem.find(u8, parts.src1.?, "[") != null) {
                 try trackVariable(seen_regs, variables, parts.dest.?);
                 return ir.load(inst.address, regVar(parts.dest.?), resolveOperand(parts.src1.?, db));
             }
@@ -858,7 +858,7 @@ fn liftInstruction(
         if (parts.dest != null) {
             try trackVariable(seen_regs, variables, parts.dest.?);
             const prefix = if (eqlIgnoreCase(mnemonic, "neg")) "-" else "~";
-            const src_expr = std.fmt.allocPrint(allocator, "{s}{s}", .{ prefix, regVar(parts.dest.?) }) catch inst_operands;
+            const src_expr = allocator.print("{s}{s}", .{ prefix, regVar(parts.dest.?) }) catch inst_operands;
             return ir.assign(inst.address, regVar(parts.dest.?), src_expr);
         }
     }
@@ -899,7 +899,7 @@ fn splitOperands(allocator: std.mem.Allocator, operands: []const u8) OperandPart
     // addInstruction call (e.g. ensureLiftedIR processing the next proc in a
     // cluster) can rehash the HashMap and move the bucket, leaving the
     // sub-slice dangling. Caching the IRFunction with such slices crashes
-    // the renderer with EXC_BAD_ACCESS in std.mem.indexOfScalarPos when it
+    // the renderer with EXC_BAD_ACCESS in std.mem.findScalarPos when it
     // reads IRStatement strings later in the same request.
     var parts = OperandParts{};
     var count: usize = 0;
@@ -950,7 +950,7 @@ fn splitOperands(allocator: std.mem.Allocator, operands: []const u8) OperandPart
 fn resolveOperand(operand: []const u8, db: *const db_mod.Database) []const u8 {
     if (eqlIgnoreCase(operand, "xzr") or eqlIgnoreCase(operand, "wzr")) return "#0";
     // A memory expression's displacement is not an absolute symbol address.
-    if (std.mem.indexOfScalar(u8, operand, '[') != null) return operand;
+    if (std.mem.findScalar(u8, operand, '[') != null) return operand;
     // Try to parse as address and look up name
     if (parseAddressFromOperands(operand)) |addr| {
         // Check for string reference
@@ -981,7 +981,7 @@ fn resolveCallTarget(operands: []const u8, db: *const db_mod.Database) []const u
 
 fn parseAddressFromOperands(operands: []const u8) ?u64 {
     // Look for hex pattern
-    if (std.mem.indexOf(u8, operands, "0x")) |idx| {
+    if (std.mem.find(u8, operands, "0x")) |idx| {
         const hex_start = idx + 2;
         var hex_end = hex_start;
         while (hex_end < operands.len and isHexDigit(operands[hex_end])) {
@@ -997,7 +997,7 @@ fn parseAddressFromOperands(operands: []const u8) ?u64 {
 /// Compute branch target offset from function entry. Returns null if target
 /// is before the entry (external branch).
 fn parseBranchTarget(operands: []const u8) ?u64 {
-    const idx = std.mem.lastIndexOf(u8, operands, "0x") orelse return null;
+    const idx = std.mem.findLast(u8, operands, "0x") orelse return null;
     return parseAddressFromOperands(operands[idx..]);
 }
 
@@ -1042,7 +1042,7 @@ fn x86WritesFlags(mnemonic: []const u8) bool {
 
 /// Format a binary operation as "left op right", e.g. "sp + #0x20".
 fn formatBinaryOp(allocator: std.mem.Allocator, left: []const u8, op: []const u8, right: []const u8) []const u8 {
-    return std.fmt.allocPrint(allocator, "{s} {s} {s}", .{ left, op, right }) catch {
+    return allocator.print("{s} {s} {s}", .{ left, op, right }) catch {
         return right;
     };
 }
@@ -1232,7 +1232,7 @@ test "evidence: shared handlers preserve memory effects and two operand arithmet
     const load = try liftInstruction(a, .{ .address = 3, .bytes = &.{}, .mnemonic = "mov", .operands = "rax, [rbx]", .size = 3 }, 0, &db, &seen, &vars);
     try std.testing.expectEqual(types.IRStatementType.load, load.type);
     const add = try liftInstruction(a, .{ .address = 6, .bytes = &.{}, .mnemonic = "add", .operands = "rax, rbx", .size = 3 }, 0, &db, &seen, &vars);
-    try std.testing.expect(std.mem.indexOf(u8, add.src.?, " + ") != null);
+    try std.testing.expect(std.mem.find(u8, add.src.?, " + ") != null);
     try std.testing.expect(std.mem.startsWith(u8, add.src.?, "rax + "));
     const xor = try liftInstruction(a, .{ .address = 9, .bytes = &.{}, .mnemonic = "xor", .operands = "eax, eax", .size = 2 }, 0, &db, &seen, &vars);
     try std.testing.expectEqualStrings("#0x0", xor.src.?);
@@ -1341,13 +1341,13 @@ test "evidence: LLVM R05 R06 R07 x86 arithmetic survives mature lifting" {
             if (stmt.type == .assign and stmt.address >= fixture.entry + 4) arithmetic_count += 1;
             if (stmt.address == fixture.entry + 4) {
                 try std.testing.expectEqualStrings(fixture.first, stmt.dest.?);
-                try std.testing.expect(std.mem.indexOf(u8, stmt.src.?, " + ") != null);
+                try std.testing.expect(std.mem.find(u8, stmt.src.?, " + ") != null);
             }
             const original = db.getInstruction(stmt.address).?;
             if (eqlIgnoreCase(original.mnemonic, "lea")) {
                 lea_count += 1;
-                try std.testing.expectEqualStrings(original.operands[0..std.mem.indexOfScalar(u8, original.operands, ',').?], stmt.dest.?);
-                try std.testing.expect(std.mem.indexOfScalar(u8, stmt.src.?, '[') != null);
+                try std.testing.expectEqualStrings(original.operands[0..std.mem.findScalar(u8, original.operands, ',').?], stmt.dest.?);
+                try std.testing.expect(std.mem.findScalar(u8, stmt.src.?, '[') != null);
             }
         }
         try std.testing.expectEqual(@as(usize, 10), arithmetic_count);

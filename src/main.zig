@@ -5,14 +5,14 @@
 const std = @import("std");
 const types = @import("types.zig");
 const server = @import("server.zig");
+const tools = @import("tools.zig");
 const macho = @import("loaders/macho.zig");
 const elf = @import("loaders/elf.zig");
 const pe = @import("loaders/pe.zig");
 const json = @import("util/json.zig");
 const http = @import("util/http.zig");
 const pipeline = @import("analysis/pipeline.zig");
-
-const version_string = "7.17.0";
+const runtime = @import("runtime.zig");
 
 /// Max binary size: 2GB. The real limit is available RAM — Zig's allocator
 /// will fail gracefully if the machine can't handle it.
@@ -32,8 +32,8 @@ const FileWriter = struct {
 
     pub fn print(self: FileWriter, comptime fmt: []const u8, args: anytype) !void {
         var stack_buf: [4096]u8 = undefined;
-        const rendered = std.fmt.bufPrint(&stack_buf, fmt, args) catch {
-            const allocated = try std.fmt.allocPrint(std.heap.page_allocator, fmt, args);
+        const rendered = std.mem.print(&stack_buf, fmt, args) catch {
+            const allocated = try std.heap.page_allocator.print(fmt, args);
             defer std.heap.page_allocator.free(allocated);
             try self.writeAll(allocated);
             return;
@@ -76,6 +76,7 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(1);
     }
 
+    runtime.trace_loads = std.mem.eql(u8, init.environ_map.get("PHORA_TRACE_LOAD") orelse "", "1");
     const command = args[1];
 
     if (std.mem.eql(u8, command, "serve")) {
@@ -102,7 +103,7 @@ pub fn main(init: std.process.Init) !void {
 
 fn cmdStdio(allocator: std.mem.Allocator, io: std.Io) !void {
     const stderr = stderrWriter(io);
-    try stderr.print("Phora MCP server v{s} (stdio)\n", .{version_string});
+    try stderr.print("Phora MCP server v{s} (stdio)\n", .{runtime.version});
 
     var mcp = server.McpServer.init(allocator, io, 0);
     defer mcp.deinit();
@@ -111,8 +112,9 @@ fn cmdStdio(allocator: std.mem.Allocator, io: std.Io) !void {
     var stdin_reader = std.Io.File.stdin().readerStreaming(io, &stdin_buf);
     const stdout = stdoutWriter(io);
 
-    // Session ID — null on first request, server creates one.
+    // The response owns its session header, so retain a copy for this stream.
     var session_id: ?[]const u8 = null;
+    defer if (session_id) |id| allocator.free(id);
 
     // Read JSON-RPC messages line by line from stdin
     while (true) {
@@ -125,56 +127,53 @@ fn cmdStdio(allocator: std.mem.Allocator, io: std.Io) !void {
 
         if (line.len == 0) continue;
 
-        const response = mcp.processRequest(line, session_id);
-        // v7.15.0 B1 pass 2 NOTE (DEFERRED to v7.15.1): originally freed
-        // response.body via mcp.allocator here. The HTTP transport hit a
-        // concurrent-stress crash with the matching change, so the pass-2
-        // arena deinit + body free was deferred. Stdio doesn't see the
-        // concurrency hazard but we keep the two transports symmetric.
-
-        // Capture session ID from first response
-        if (session_id == null and response.session_id != null) {
-            session_id = response.session_id;
-        }
-
-        // Notifications return 202 with empty body — don't write anything
-        if (response.body.len > 0) {
-            // stdio transport: newline is the message delimiter, so strip
-            // any literal newlines from the JSON response body.
-            const out = try allocator.dupe(u8, response.body);
-            defer allocator.free(out);
-            for (out) |*c| {
-                if (c.* == '\n' or c.* == '\r') c.* = ' ';
+        {
+            const response = mcp.processRequest(line, session_id);
+            defer response.deinit();
+            if (session_id == null) {
+                if (response.session_id) |id| session_id = try allocator.dupe(u8, id);
             }
-            try stdout.writeAll(out);
-            try stdout.writeByte('\n');
+            try writeStdioResponse(allocator, stdout, response.body);
         }
 
-        // Drain any pending notifications (e.g. tools/list_changed after load_binary)
-        // and write each as a separate line to stdout.
-        // v7.15.0 B2: drain BOTH the active stdio session AND the stdio sentinel
-        // slot (broadcasts always land in the sentinel; per-session events land
-        // in the real session id once it's known).
-        const sentinel_notifs = mcp.drainNotifications("__stdio__");
-        defer if (sentinel_notifs.len > 0) allocator.free(sentinel_notifs);
-        for (sentinel_notifs) |notification| {
-            defer allocator.free(notification);
-            try stdout.writeAll(notification);
-            try stdout.writeByte('\n');
+        try writeNotifications(&mcp, stdout, server.McpServer.STDIO_SESSION);
+        if (session_id) |sid| try writeNotifications(&mcp, stdout, sid);
+    }
+}
+
+fn writeStdioResponse(allocator: std.mem.Allocator, stdout: anytype, body: []const u8) !void {
+    if (body.len == 0) return;
+    // Most responses are already single-line JSON. Avoid copying large results
+    // unless a multiline literal needs framing for the stdio transport.
+    if (std.mem.findScalar(u8, body, '\n') != null or std.mem.findScalar(u8, body, '\r') != null) {
+        const out = try allocator.dupe(u8, body);
+        defer allocator.free(out);
+        for (out) |*c| {
+            if (c.* == '\n' or c.* == '\r') c.* = ' ';
         }
-        if (session_id) |sid| {
-            const session_notifs = mcp.drainNotifications(sid);
-            defer if (session_notifs.len > 0) allocator.free(session_notifs);
-            for (session_notifs) |notification| {
-                defer allocator.free(notification);
-                try stdout.writeAll(notification);
-                try stdout.writeByte('\n');
-            }
-        }
+        try stdout.writeAll(out);
+    } else {
+        try stdout.writeAll(body);
+    }
+    try stdout.writeByte('\n');
+}
+
+fn writeNotifications(mcp: *server.McpServer, stdout: anytype, sid: []const u8) !void {
+    const notifications = mcp.drainNotifications(sid);
+    defer {
+        // A failed write must release the remaining queued messages too.
+        for (notifications) |msg| mcp.allocator.free(msg);
+        if (notifications.len != 0) mcp.allocator.free(notifications);
+    }
+    for (notifications) |msg| {
+        try stdout.writeAll(msg);
+        try stdout.writeByte('\n');
     }
 }
 
 fn cmdServe(allocator: std.mem.Allocator, io: std.Io, env: *std.process.Environ.Map, args: []const []const u8) !void {
+    tools.configureMemoryBudget(env.get("PHORA_MAX_RSS_MB"));
+    tools.configureLoadWorkers(env.get("PHORA_LOAD_WORKERS"));
     var config: http.Config = .{};
     if (env.get("PHORA_HTTP_TOKEN")) |token| {
         if (token.len > 0) config.token = token;
@@ -268,7 +267,7 @@ fn cmdServe(allocator: std.mem.Allocator, io: std.Io, env: *std.process.Environ.
     };
 
     const stdout = stdoutWriter(io);
-    try stdout.print("Phora MCP server v{s}\n", .{version_string});
+    try stdout.print("Phora MCP server v{s}\n", .{runtime.version});
     try stdout.print("Listening on {s}:{d}\n", .{ config.host, config.port });
     try stdout.print("Transport: Streamable HTTP (JSON-RPC 2.0)\n", .{});
     if (config.token != null) {
@@ -540,7 +539,7 @@ fn cmdInfo(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
 
 fn cmdVersion(io: std.Io) void {
     const stdout = stdoutWriter(io);
-    stdout.print("phora {s}\n", .{version_string}) catch {};
+    stdout.print("phora {s}\n", .{runtime.version}) catch {};
 }
 
 // ============================================================================
@@ -629,4 +628,24 @@ fn loadBinary(allocator: std.mem.Allocator, path: []const u8, data: []const u8, 
             return doc;
         },
     };
+}
+
+test "stdio response framing preserves escaped newlines and skips empty notifications" {
+    const t = std.testing;
+    var output = std.Io.Writer.Allocating.init(t.allocator);
+    defer output.deinit();
+    try writeStdioResponse(t.allocator, &output.writer, "");
+    try writeStdioResponse(t.allocator, &output.writer, "{\"text\":\"a\\nb\"}");
+    try writeStdioResponse(t.allocator, &output.writer, "{\r\n\"id\":1}");
+    try t.expectEqualStrings("{\"text\":\"a\\nb\"}\n{  \"id\":1}\n", output.written());
+}
+
+test "stdio frees every notification on a failed write" {
+    const t = std.testing;
+    var mcp = server.McpServer.init(t.allocator, t.io, 0);
+    defer mcp.deinit();
+    mcp.queueLogNotification("stdio-test", .info, "test", "first", "");
+    mcp.queueLogNotification("stdio-test", .info, "test", "second", "");
+    var closed = std.Io.Writer.fixed(&.{});
+    try t.expectError(error.WriteFailed, writeNotifications(&mcp, &closed, "stdio-test"));
 }

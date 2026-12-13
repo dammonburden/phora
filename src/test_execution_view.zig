@@ -49,8 +49,8 @@ test "execution pages preserve every operation, header inputs, bytes and provena
         try std.testing.expectEqualStrings("basic_blocks[].execution.text", page.object.get("instructions_at").?.string);
         const workflow = page.object.get("reconstruction_workflow").?.string;
         try std.testing.expect(workflow.len < 600);
-        try std.testing.expect(std.mem.indexOf(u8, workflow, "both destinations") != null);
-        try std.testing.expect(std.mem.indexOf(u8, workflow, "checking equivalence") != null);
+        try std.testing.expect(std.mem.find(u8, workflow, "both destinations") != null);
+        try std.testing.expect(std.mem.find(u8, workflow, "checking equivalence") != null);
         try std.testing.expect(page.object.get("register_flow_evidence") == null);
         total_steps += stepsCount(page);
         total_blocks += page.object.get("basic_blocks").?.array.items.len;
@@ -63,21 +63,21 @@ test "execution pages preserve every operation, header inputs, bytes and provena
             var rows = std.mem.splitScalar(u8, row_text, '\n');
             while (rows.next()) |row| {
                 if (!std.mem.startsWith(u8, row, "  0x")) continue;
-                const bytes_begin = std.mem.indexOfScalar(u8, row, '[').? + 1;
-                const original_word = try std.fmt.allocPrint(a, "{x}", .{bytes[(total_steps - @as(usize, @intCast(execution.object.get("emitted_steps").?.integer)) + row_count) * 4 ..][0..4]});
+                const bytes_begin = std.mem.findScalar(u8, row, '[').? + 1;
+                const original_word = try a.print("{x}", .{bytes[(total_steps - @as(usize, @intCast(execution.object.get("emitted_steps").?.integer)) + row_count) * 4 ..][0..4]});
                 try std.testing.expectEqualStrings(original_word, row[bytes_begin .. bytes_begin + 8]);
-                try std.testing.expect(std.mem.indexOf(u8, row, "] ") != null);
+                try std.testing.expect(std.mem.find(u8, row, "] ") != null);
                 row_count += 1;
             }
             try std.testing.expectEqual(@as(usize, @intCast(execution.object.get("emitted_steps").?.integer)), row_count);
             if (std.mem.eql(u8, block.object.get("start").?.string, "0x1004")) {
                 const text = execution.object.get("text").?.string;
-                try std.testing.expect(std.mem.indexOf(u8, text, "@in_0x1004") != null);
-                try std.testing.expect(std.mem.indexOf(u8, text, "via 0x1000 = zext32(w11@0x1000)") != null);
-                try std.testing.expect(std.mem.indexOf(u8, text, "via 0x1004 = zext32(w11@0x1004)") != null);
+                try std.testing.expect(std.mem.find(u8, text, "@in_0x1004") != null);
+                try std.testing.expect(std.mem.find(u8, text, "via 0x1000 = zext32(w11@0x1000)") != null);
+                try std.testing.expect(std.mem.find(u8, text, "via 0x1004 = zext32(w11@0x1004)") != null);
                 try std.testing.expect(block.object.get("loop_context").?.object.get("is_loop_header").?.bool);
                 try std.testing.expectEqualStrings("0x1004", block.object.get("loop_context").?.object.get("containing_headers").?.array.items[0].string);
-                try std.testing.expect(std.mem.indexOf(u8, text, "0x1004 [6b050011;") != null);
+                try std.testing.expect(std.mem.find(u8, text, "0x1004 [6b050011;") != null);
                 saw_header = true;
             }
         }
@@ -98,7 +98,7 @@ test "execution pages preserve every operation, header inputs, bytes and provena
     const rebased = try call(ctx, "rebase_document", .{ .doc_id = 1, .new_base_address = 8192 });
     const rebase_result = try result(ctx, "get_cfg", .{ .doc_id = rebased.object.get("doc_id").?.integer, .function_address = 8192, .instruction_view = "execution" });
     try std.testing.expect(rebase_result.is_error);
-    try std.testing.expect(std.mem.indexOf(u8, rebase_result.json_response, "rebased documents") != null);
+    try std.testing.expect(std.mem.find(u8, rebase_result.json_response, "rebased documents") != null);
 }
 
 test "execution opaque barriers retain raw bytes and explicitly reset following sources" {
@@ -118,17 +118,17 @@ test "execution opaque barriers retain raw bytes and explicitly reset following 
     var found_opaque = false;
     for (cfg.object.get("basic_blocks").?.array.items) |block| {
         const text = block.object.get("execution").?.object.get("text").?.string;
-        if (std.mem.indexOf(u8, text, "OPAQUE") != null) {
-            try std.testing.expect(std.mem.indexOf(u8, text, "0x4 [001c0012;") != null);
+        if (std.mem.find(u8, text, "OPAQUE") != null) {
+            try std.testing.expect(std.mem.find(u8, text, "0x4 [001c0012;") != null);
             found_opaque = true;
         }
     }
     try std.testing.expect(found_opaque);
     const row_note = cfg.object.get("instruction_rows_note").?.string;
-    try std.testing.expect(std.mem.indexOf(u8, row_note, "not a missing instruction") != null);
+    try std.testing.expect(std.mem.find(u8, row_note, "not a missing instruction") != null);
     try std.testing.expectEqual(@as(usize, 4), stepsCount(cfg));
     const encoded_cfg = try json.stringify(a, cfg);
-    try std.testing.expect(std.mem.indexOf(u8, encoded_cfg, "@opaque_0x4") != null);
+    try std.testing.expect(std.mem.find(u8, encoded_cfg, "@opaque_0x4") != null);
     const invalid = try result(ctx, "get_cfg", .{ .function_address = 0, .instruction_view = "foo" });
     try std.testing.expect(invalid.is_error);
     const invalid_type = try result(ctx, "get_cfg", .{ .function_address = 0, .instruction_view = true });
@@ -148,7 +148,7 @@ test "execution rejects unsupported architectures and retains x86 automatic cont
     _ = try call(ctx, "load_binary", .{ .path = path, .options = .{ .arch = "x86_64", .base = 0, .entry = 0 } });
     const unsupported = try result(ctx, "get_cfg", .{ .function_address = 0, .instruction_view = "execution" });
     try std.testing.expect(unsupported.is_error);
-    try std.testing.expect(std.mem.indexOf(u8, unsupported.json_response, "ARM64 only") != null);
+    try std.testing.expect(std.mem.find(u8, unsupported.json_response, "ARM64 only") != null);
     const full = try call(ctx, "get_binary_context", .{ .mode = "auto" });
     try std.testing.expect(full.object.get("disasm") != null);
     const evidence = full.object.get("control_flow_evidence").?;
@@ -183,8 +183,8 @@ test "execution bounded instruction tail has exact primary byte continuation" {
     const exact = try call(ctx, "read_bytes", omitted.object.get("raw_bytes_call").?.object.get("arguments").?);
     const disassembly = try call(ctx, "disassemble_range", omitted.object.get("next_call").?.object.get("arguments").?);
     const disassembly_json = try json.stringify(a, disassembly);
-    try std.testing.expect(std.mem.indexOf(u8, disassembly_json, "0x1400") != null);
-    const expected = try std.fmt.allocPrint(a, "{x}", .{bytes[256 * 4 ..]});
+    try std.testing.expect(std.mem.find(u8, disassembly_json, "0x1400") != null);
+    const expected = try a.print("{x}", .{bytes[256 * 4 ..]});
     try std.testing.expectEqualStrings(expected, exact.object.get("hex").?.string);
     try std.testing.expect(!(cfg.object.get("partial").?.bool));
 }
@@ -213,7 +213,7 @@ test "execution response budget shrinks blocks while continuations cover the gra
         try std.testing.expect(encoded.len <= 80000 - 2048);
         try std.testing.expect(!page.object.get("disassembly_omitted").?.bool);
         for (page.object.get("basic_blocks").?.array.items) |block| {
-            const expected = try std.fmt.allocPrint(a, "0x{x}", .{4096 + count * 4});
+            const expected = try a.print("0x{x}", .{4096 + count * 4});
             try std.testing.expectEqualStrings(expected, block.object.get("start").?.string);
             count += 1;
         }
@@ -245,5 +245,5 @@ test "execution tiny undecoded CFG tail exposes complete executable byte continu
     const follow = coverage.object.get("range_calls").?.array.items[0];
     const disassembly = try call(ctx, "disassemble_range", follow.object.get("arguments").?);
     const encoded = try json.stringify(a, disassembly);
-    try std.testing.expect(std.mem.indexOf(u8, encoded, "0x100c") != null);
+    try std.testing.expect(std.mem.find(u8, encoded, "0x100c") != null);
 }

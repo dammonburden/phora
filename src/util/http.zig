@@ -9,6 +9,13 @@ pub const HttpResponse = struct {
     body: []const u8,
     content_type: []const u8,
     session_id: ?[]const u8,
+    /// A handler can transfer its complete request arena to the transport.
+    /// The body and session header remain valid until the final write.
+    arena: ?std.heap.ArenaAllocator = null,
+
+    pub fn deinit(self: HttpResponse) void {
+        if (self.arena) |arena| arena.deinit();
+    }
 };
 
 pub const RequestContext = struct {
@@ -114,8 +121,7 @@ fn handleConnection(
                 .method = req.method,
                 .path = req.path,
             };
-            const response = handler_fn(context, body, req_ctx);
-            try sendResponse(writer, config, response.status, response.content_type, response.session_id, response.body);
+            try sendOwnedResponse(writer, config, handler_fn(context, body, req_ctx));
         } else if (std.ascii.eqlIgnoreCase(req.method, "OPTIONS")) {
             try sendResponse(writer, config, 204, "text/plain", null, "");
         } else if (std.ascii.eqlIgnoreCase(req.method, "GET")) {
@@ -154,7 +160,7 @@ fn readHeader(allocator: Allocator, reader: *std.Io.Reader) ![]u8 {
 }
 
 fn parseRequest(header: []const u8) !ParsedRequest {
-    const first_line_end = std.mem.indexOf(u8, header, "\r\n") orelse return error.BadRequest;
+    const first_line_end = std.mem.find(u8, header, "\r\n") orelse return error.BadRequest;
     const first_line = header[0..first_line_end];
     var first_it = std.mem.splitScalar(u8, first_line, ' ');
     const method = first_it.next() orelse return error.BadRequest;
@@ -167,7 +173,7 @@ fn parseRequest(header: []const u8) !ParsedRequest {
     var lines = std.mem.splitSequence(u8, header[first_line_end + 2 ..], "\r\n");
     while (lines.next()) |line| {
         if (line.len == 0) break;
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const colon = std.mem.findScalar(u8, line, ':') orelse continue;
         const name = std.mem.trim(u8, line[0..colon], " \t");
         const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
         if (std.ascii.eqlIgnoreCase(name, "content-length")) {
@@ -241,6 +247,11 @@ fn handleSseRequest(
     try writer.flush();
 }
 
+fn sendOwnedResponse(writer: *std.Io.Writer, config: Config, response: HttpResponse) !void {
+    defer response.deinit();
+    try sendResponse(writer, config, response.status, response.content_type, response.session_id, response.body);
+}
+
 fn sendResponse(
     writer: *std.Io.Writer,
     config: Config,
@@ -309,4 +320,25 @@ test "HTTP token authorization is strict bearer auth" {
     try std.testing.expect(!isAuthorized(.{ .method = "POST", .path = "/mcp", .content_length = 0, .session_id = null, .authorization = "Bearer wrong" }, config));
     try std.testing.expect(isAuthorized(.{ .method = "POST", .path = "/mcp", .content_length = 0, .session_id = null, .authorization = "Bearer secret" }, config));
     try std.testing.expect(isAuthorized(.{ .method = "POST", .path = "/mcp", .content_length = 0, .session_id = null, .authorization = null }, .{}));
+}
+
+test "HTTP response releases the request arena after a flush or a write failure" {
+    const t = std.testing;
+    const Fixture = struct {
+        fn response() !HttpResponse {
+            var arena = std.heap.ArenaAllocator.init(t.allocator);
+            errdefer arena.deinit();
+            const body = try arena.allocator().dupe(u8, "{\"ok\":true}");
+            const sid = try arena.allocator().dupe(u8, "test-session");
+            return .{ .status = 200, .body = body, .content_type = "application/json", .session_id = sid, .arena = arena };
+        }
+    };
+    var output = std.Io.Writer.Allocating.init(t.allocator);
+    defer output.deinit();
+    try sendOwnedResponse(&output.writer, .{}, try Fixture.response());
+    try t.expect(std.mem.find(u8, output.written(), "mcp-session-id: test-session\r\n") != null);
+    try t.expect(std.mem.endsWith(u8, output.written(), "\r\n\r\n{\"ok\":true}"));
+
+    var closed = std.Io.Writer.fixed(&.{});
+    try t.expectError(error.WriteFailed, sendOwnedResponse(&closed, .{}, try Fixture.response()));
 }

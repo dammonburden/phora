@@ -75,6 +75,14 @@ pub fn parseLeaky(comptime T: type, allocator: Allocator, json_str: []const u8) 
 
 /// Build a successful API response with a single result item.
 pub fn successResponse(allocator: Allocator, input: []const u8, result_json: []const u8, time_ms: i64) ![]const u8 {
+    return successEnvelope(allocator, input, result_json, time_ms, false);
+}
+
+pub fn successResponseCached(allocator: Allocator, input: []const u8, result_json: []const u8, time_ms: i64) ![]const u8 {
+    return successEnvelope(allocator, input, result_json, time_ms, true);
+}
+
+fn successEnvelope(allocator: Allocator, input: []const u8, result_json: []const u8, time_ms: i64, cached: bool) ![]const u8 {
     var buf: std.Io.Writer.Allocating = .init(allocator);
     errdefer buf.deinit();
     const w = &buf.writer;
@@ -85,6 +93,7 @@ pub fn successResponse(allocator: Allocator, input: []const u8, result_json: []c
     try w.writeAll(result_json);
     try w.writeAll(",\"error\":null,\"metadata\":{\"execution_time_ms\":");
     try w.print("{d}", .{time_ms});
+    if (cached) try w.writeAll(",\"cache_hit\":true");
     try w.writeAll("}}],\"summary\":{\"total\":1,\"succeeded\":1,\"failed\":0}}");
 
     return buf.toOwnedSlice();
@@ -248,32 +257,43 @@ pub const SESSION_EXPIRED: i32 = -32001;
 
 /// Write a JSON-escaped string (with quotes) to the writer.
 pub fn writeJsonString(writer: anytype, s: []const u8) !void {
+    // Section and symbol names can contain arbitrary bytes. Preserve valid
+    // UTF-8 sequences and escape each remaining byte as \u00XX.
+    const hex = "0123456789abcdef";
     try writer.writeByte('"');
-    for (s) |c| {
+    var i: usize = 0;
+    while (i < s.len) {
+        const c = s[i];
         switch (c) {
             '"' => try writer.writeAll("\\\""),
             '\\' => try writer.writeAll("\\\\"),
             '\n' => try writer.writeAll("\\n"),
             '\r' => try writer.writeAll("\\r"),
             '\t' => try writer.writeAll("\\t"),
-            else => {
-                if (c < 0x20) {
-                    // Write \uXXXX escape for control characters
-                    const hex = "0123456789abcdef";
-                    const escape = [6]u8{ '\\', 'u', '0', '0', hex[c >> 4], hex[c & 0x0f] };
-                    try writer.writeAll(&escape);
-                } else {
-                    try writer.writeByte(c);
+            0x00...0x08, 0x0b, 0x0c, 0x0e...0x1f => {
+                const escape = [6]u8{ '\\', 'u', '0', '0', hex[c >> 4], hex[c & 0x0f] };
+                try writer.writeAll(&escape);
+            },
+            0x20...0x21, 0x23...0x5b, 0x5d...0x7f => try writer.writeByte(c),
+            0x80...0xff => {
+                const seq_len = std.unicode.utf8ByteSequenceLength(c) catch 0;
+                if (seq_len > 1 and i + seq_len <= s.len and std.unicode.utf8ValidateSlice(s[i .. i + seq_len])) {
+                    try writer.writeAll(s[i .. i + seq_len]);
+                    i += seq_len;
+                    continue;
                 }
+                const escape = [6]u8{ '\\', 'u', '0', '0', hex[c >> 4], hex[c & 0x0f] };
+                try writer.writeAll(&escape);
             },
         }
+        i += 1;
     }
     try writer.writeByte('"');
 }
 
 /// Format a u64 address as a hex string like "0x100001234".
 pub fn formatAddress(buf: []u8, address: u64) []const u8 {
-    const result = std.fmt.bufPrint(buf, "0x{x}", .{address}) catch return "0x?";
+    const result = std.mem.print(buf, "0x{x}", .{address}) catch return "0x?";
     return result;
 }
 
@@ -292,6 +312,9 @@ pub fn serializeDocumentInfo(allocator: Allocator, doc: types.Document) ![]const
 
     try w.writeAll("{\"doc_id\":");
     try w.print("{d}", .{doc.id});
+    if (doc.mapped_only) {
+        try w.print(",\"analysis_status\":\"metadata\",\"file_size\":{d}", .{doc.data.len});
+    }
     try w.writeAll(",\"path\":");
     try writeJsonString(w, doc.path);
     try w.writeAll(",\"format\":");
@@ -324,15 +347,10 @@ pub fn serializeDocumentInfo(allocator: Allocator, doc: types.Document) ![]const
     // next_target_template, surface the resolved string at top level as
     // `runtime_next_target` so the LLM doesn't have to guess what to
     // inspect next.
-    var fired_count: u32 = 0;
-    var fired_idx: usize = 0;
-    for (strings_mod.ADAPTERS, 0..) |adapter, ai| {
-        if (adapter.detect(&doc)) {
-            fired_count += 1;
-            fired_idx = ai;
-        }
-    }
-    if (strings_mod.detectRuntime(&doc)) |rt_name| {
+    const matches = strings_mod.runtimeMatches(&doc);
+    if (matches != 0) {
+        const fired_idx = @ctz(matches);
+        const rt_name = strings_mod.ADAPTERS[fired_idx].name;
         var bundle_size: u64 = 0;
         for (doc.segments) |seg| {
             if (strings_mod.isPackedSegment(seg.name)) {
@@ -346,7 +364,7 @@ pub fn serializeDocumentInfo(allocator: Allocator, doc: types.Document) ![]const
         if (bundle_size > 0) {
             try w.print(",\"bundle_size\":{d}", .{bundle_size});
         }
-        if (fired_count == 1) {
+        if (@popCount(matches) == 1) {
             const fired_adapter = strings_mod.ADAPTERS[fired_idx];
             if (fired_adapter.next_target_template) |tpl| {
                 if (strings_mod.resolveNextTarget(allocator, tpl, doc.path)) |resolved| {
@@ -460,4 +478,17 @@ test "jsonRpcError" {
     const obj = parsed.value.object;
     const err_obj = obj.get("error").?.object;
     try std.testing.expectEqual(@as(i64, -32601), err_obj.get("code").?.integer);
+}
+
+test "writeJsonString: invalid UTF-8 and control bytes still give valid JSON" {
+    var buf: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer buf.deinit();
+    // ".t\xffxt" (fuzzed PE section name), a lone continuation byte, a truncated 3-byte
+    // sequence at the end, real UTF-8 (é, 漢), quote/backslash and control bytes.
+    try writeJsonString(&buf.writer, ".t\xffxt|\x80|\xc3\xa9|\xe6\xbc\xa2|\"\\\x01\x7f|\xe6\xbc");
+    const out = buf.written();
+    try std.testing.expect(std.unicode.utf8ValidateSlice(out));
+    var parsed = try std.json.parseFromSlice([]const u8, std.testing.allocator, out, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings(".t\u{ff}xt|\u{80}|\u{e9}|\u{6f22}|\"\\\x01\x7f|\u{e6}\u{bc}", parsed.value);
 }

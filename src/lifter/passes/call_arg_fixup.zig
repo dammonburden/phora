@@ -131,7 +131,7 @@ pub fn run(allocator: std.mem.Allocator, func: *types.IRFunction) !void {
                             // Gap: argN unwritten but a higher arg was. Fall
                             // back to the canonical name "argN" so we render
                             // a placeholder rather than crash.
-                            const name = try std.fmt.allocPrint(allocator, "arg{d}", .{i});
+                            const name = try allocator.print("arg{d}", .{i});
                             break :blk name;
                         };
                         if (state.last_write[i] != null) {

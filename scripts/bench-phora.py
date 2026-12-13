@@ -13,6 +13,7 @@ import pathlib
 import select
 import subprocess
 import sys
+import threading
 import time
 from typing import Any
 
@@ -47,71 +48,122 @@ class McpError(RuntimeError):
 
 
 class McpSession:
-    def __init__(self, phora: pathlib.Path, timeout_s: float):
+    def __init__(self, phora: pathlib.Path, timeout_s: float, *, env: dict[str, str] | None = None):
         self.timeout_s = timeout_s
         self.next_id = 1
+        self.pending = bytearray()
+        self.tail = b""
+        self.closed = False
         self.proc = subprocess.Popen(
             [str(phora), "serve", "--stdio"],
+            env=env,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
-            bufsize=1,
+            bufsize=0,
         )
+        try:
+            os.set_blocking(self.proc.stdin.fileno(), False)
+            self.reader = threading.Thread(target=self._drain_stderr, daemon=True)
+            self.reader.start()
+        except BaseException:
+            self.proc.kill()
+            self.proc.wait()
+            self.proc.stdin.close()
+            self.proc.stdout.close()
+            self.proc.stderr.close()
+            raise
+
+    def _drain_stderr(self) -> None:
+        with self.proc.stderr as pipe:
+            while chunk := pipe.read(8192):
+                self.tail = (self.tail + chunk)[-4096:]
 
     def close(self) -> None:
-        if self.proc.poll() is None:
-            self.proc.terminate()
+        if self.closed:
+            return
+        self.closed = True
+        try:
+            # EOF allows Phora to finish teardown. Drain trailing notifications
+            # so even a full stdout pipe cannot stall a normal exit.
+            self.proc.stdin.close()
+            deadline = time.monotonic() + min(3.0, max(0.1, self.timeout_s))
+            while self.proc.poll() is None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not select.select([self.proc.stdout], [], [], remaining)[0]:
+                    break
+                if not self.proc.stdout.read(65536):
+                    break
             try:
-                self.proc.wait(timeout=3)
-            except subprocess.TimeoutExpired:
+                status = self.proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired as exc:
+                raise McpError("MCP process did not exit after stdin closed") from exc
+            if status != 0:
+                raise McpError(f"MCP process exited with status {status}")
+        finally:
+            if self.proc.poll() is None:
                 self.proc.kill()
-                self.proc.wait(timeout=3)
+                self.proc.wait()
+            self.proc.stdout.close()
+            self.pending.clear()
+            self.reader.join(timeout=3)
+
+    def _send(self, message: dict[str, Any]) -> float:
+        deadline = time.monotonic() + self.timeout_s
+        data = memoryview((json.dumps(message, separators=(",", ":")) + "\n").encode())
+        pipe = self.proc.stdin
+        while data:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([], [pipe], [], remaining)[1]:
+                raise McpError(f"timeout sending MCP {message['method']}")
+            try:
+                sent = pipe.write(data)
+            except BrokenPipeError as exc:
+                raise McpError(f"MCP stdin closed while sending {message['method']}") from exc
+            if sent:
+                data = data[sent:]
+        return deadline
 
     def request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
-        if self.proc.stdin is None or self.proc.stdout is None:
-            raise McpError("MCP process pipes are unavailable")
         req_id = self.next_id
         self.next_id += 1
         req: dict[str, Any] = {"jsonrpc": "2.0", "id": req_id, "method": method}
         if params is not None:
             req["params"] = params
-        self.proc.stdin.write(json.dumps(req, separators=(",", ":")) + "\n")
-        self.proc.stdin.flush()
-
-        deadline = time.monotonic() + self.timeout_s
+        deadline = self._send(req)
+        # A single read may contain both notifications and the response.
+        # Check buffered lines before polling the pipe for more data.
+        start = 0
         while True:
-            if self.proc.poll() is not None:
-                stderr = ""
-                if self.proc.stderr is not None:
-                    stderr = self.proc.stderr.read()[-2000:]
-                raise McpError(f"MCP process exited with {self.proc.returncode}: {stderr}")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise McpError(f"timeout waiting for MCP response to {method}")
-            ready, _, _ = select.select([self.proc.stdout], [], [], remaining)
-            if not ready:
+            end = self.pending.find(b"\n", start)
+            if end < 0:
+                if not select.select([self.proc.stdout], [], [], remaining)[0]:
+                    raise McpError(f"timeout waiting for MCP response to {method}")
+                chunk = self.proc.stdout.read(65536)
+                if not chunk:
+                    raise McpError(f"MCP stdout closed while waiting for {method}")
+                start = len(self.pending)
+                self.pending.extend(chunk)
                 continue
-            line = self.proc.stdout.readline()
-            if line == "":
-                raise McpError(f"MCP stdout closed while waiting for {method}")
-            try:
-                resp = json.loads(line)
-            except json.JSONDecodeError:
+            line = self.pending[:end]
+            del self.pending[:end + 1]
+            start = 0
+            if not line or line.isspace():
                 continue
+            resp = json.loads(line)
             if resp.get("id") == req_id:
                 if "error" in resp:
                     raise McpError(json.dumps(resp["error"], sort_keys=True))
                 return resp
 
     def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
-        if self.proc.stdin is None:
-            raise McpError("MCP process stdin is unavailable")
         msg: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
         if params is not None:
             msg["params"] = params
-        self.proc.stdin.write(json.dumps(msg, separators=(",", ":")) + "\n")
-        self.proc.stdin.flush()
+        self._send(msg)
 
     def initialize(self) -> dict[str, Any]:
         resp = self.request(
@@ -139,7 +191,9 @@ def load_cases(path: pathlib.Path) -> dict[str, Any]:
     return data
 
 
-def resolve_target(case: dict[str, Any]) -> pathlib.Path | None:
+def resolve_target(case: dict[str, Any], phora: pathlib.Path = DEFAULT_PHORA) -> pathlib.Path | None:
+    if case["id"] == "phora-self-context":
+        return phora.resolve() if phora.is_file() else None
     for raw in case.get("targets", []):
         target = pathlib.Path(raw)
         if not target.is_absolute():
@@ -306,7 +360,7 @@ def run_case(
     strict: bool,
     repeat_index: int,
 ) -> dict[str, Any]:
-    target = resolve_target(case)
+    target = resolve_target(case, phora)
     report: dict[str, Any] = {
         "case_id": case["id"],
         "agent": label,
@@ -361,7 +415,13 @@ def run_case(
         report["valid_json"] = False
         report["error"] = str(exc)
     finally:
-        session.close()
+        try:
+            session.close()
+        except McpError as exc:
+            report["valid_json"] = False
+            report["error"] = f"{report['error']}. {exc}" if "error" in report else str(exc)
+        if "error" in report and session.tail:
+            report["stderr_tail"] = session.tail.decode(errors="replace")
 
     score_case(report, case)
     return report
@@ -408,9 +468,9 @@ def select_cases(data: dict[str, Any], wanted: list[str] | None) -> list[dict[st
     return selected
 
 
-def print_dry_run(cases: list[dict[str, Any]]) -> None:
+def print_dry_run(cases: list[dict[str, Any]], phora: pathlib.Path = DEFAULT_PHORA) -> None:
     for case in cases:
-        target = resolve_target(case)
+        target = resolve_target(case, phora)
         status = "ready" if target else "skip"
         print(f"{status:5} {case['id']} -> {target or case.get('targets', [])}")
 
@@ -561,11 +621,11 @@ def main() -> int:
 
     data = load_cases(args.cases)
     cases = select_cases(data, args.case_ids)
+    phora = args.phora if args.phora.is_absolute() else ROOT / args.phora
     if args.dry_run:
-        print_dry_run(cases)
+        print_dry_run(cases, phora)
         return 0
 
-    phora = args.phora if args.phora.is_absolute() else ROOT / args.phora
     ensure_phora(phora, args.no_build)
     timeout_s = args.timeout_s or float(data.get("default_call_timeout_s", 120))
 

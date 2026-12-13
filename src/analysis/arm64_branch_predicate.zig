@@ -129,10 +129,10 @@ test "Go memmove adjacent subs branch identifies input phase and unsigned carry"
     var output = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer output.deinit();
     try writeJsonMember(&output.writer, 0xf1010042, 0x54fffee8, 0x10008af50);
-    try std.testing.expect(std.mem.indexOf(u8, output.written(), "unsigned(left_before) > unsigned(right_operand)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output.written(), "input_before_instruction") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output.written(), "C && !Z") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output.written(), "updated_after_instruction") != null);
+    try std.testing.expect(std.mem.find(u8, output.written(), "unsigned(left_before) > unsigned(right_operand)") != null);
+    try std.testing.expect(std.mem.find(u8, output.written(), "input_before_instruction") != null);
+    try std.testing.expect(std.mem.find(u8, output.written(), "C && !Z") != null);
+    try std.testing.expect(std.mem.find(u8, output.written(), "updated_after_instruction") != null);
 }
 
 test "bounded decoder accepts subtraction immediate and shifted register only" {
@@ -213,6 +213,6 @@ test "text uses SP spelling for immediate register 31" {
     var output = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer output.deinit();
     try writeText(&output.writer, 0xf10007ff, 0x54000008);
-    try std.testing.expect(std.mem.indexOf(u8, output.written(), "left=sp") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output.written(), "left=x31") == null);
+    try std.testing.expect(std.mem.find(u8, output.written(), "left=sp") != null);
+    try std.testing.expect(std.mem.find(u8, output.written(), "left=x31") == null);
 }

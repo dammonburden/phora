@@ -142,7 +142,7 @@ pub fn disassembleRange(
 
 /// Extract cross-references from a decoded instruction.
 fn extractXrefs(inst: types.Instruction, xrefs: *xref_mod.XrefTracker) !void {
-    extractXrefsFiltered(inst, xrefs, false);
+    try extractXrefsFiltered(inst, xrefs, false);
 }
 
 /// Extract xrefs with optional calls-only mode (lean mode for CLI).
@@ -155,7 +155,7 @@ fn extractXrefs(inst: types.Instruction, xrefs: *xref_mod.XrefTracker) !void {
 /// dangle. This bug silently produced 0 xrefs in the test_integration full
 /// path; the MCP-side `disassembleDocumentLean` worked because it operates on
 /// raw bytes and never builds Instruction values for xref extraction.
-fn extractXrefsFiltered(inst: types.Instruction, xrefs: *xref_mod.XrefTracker, calls_only: bool) void {
+fn extractXrefsFiltered(inst: types.Instruction, xrefs: *xref_mod.XrefTracker, calls_only: bool) !void {
     const mnemonic = inst.mnemonic;
     const operands = inst.operands_buf[0..inst.operands_len];
 
@@ -163,30 +163,30 @@ fn extractXrefsFiltered(inst: types.Instruction, xrefs: *xref_mod.XrefTracker, c
         std.mem.eql(u8, mnemonic, "blr") or std.mem.eql(u8, mnemonic, "BLR"))
     {
         if (parseAddress(operands)) |target| {
-            xrefs.addXref(inst.address, target, .call) catch {};
+            try xrefs.addXref(inst.address, target, .call);
         }
     } else if (!calls_only) {
         if (std.mem.eql(u8, mnemonic, "b") or std.mem.eql(u8, mnemonic, "B")) {
             if (parseAddress(operands)) |target| {
-                xrefs.addXref(inst.address, target, .jump) catch {};
+                try xrefs.addXref(inst.address, target, .jump);
             }
         } else if (isBranchMnemonic(mnemonic)) {
             if (parseAddress(operands)) |target| {
-                xrefs.addXref(inst.address, target, .jump) catch {};
+                try xrefs.addXref(inst.address, target, .jump);
             }
         } else if (std.mem.eql(u8, mnemonic, "ldr") or std.mem.eql(u8, mnemonic, "LDR")) {
             if (parsePcRelAddress(operands)) |target| {
-                xrefs.addXref(inst.address, target, .data_read) catch {};
+                try xrefs.addXref(inst.address, target, .data_read);
             }
         } else if (std.mem.eql(u8, mnemonic, "adr") or std.mem.eql(u8, mnemonic, "ADR") or
             std.mem.eql(u8, mnemonic, "adrp") or std.mem.eql(u8, mnemonic, "ADRP"))
         {
             if (parsePcRelAddress(operands)) |target| {
-                xrefs.addXref(inst.address, target, .data_read) catch {};
+                try xrefs.addXref(inst.address, target, .data_read);
             }
         } else if (std.mem.eql(u8, mnemonic, "str") or std.mem.eql(u8, mnemonic, "STR")) {
             if (parsePcRelAddress(operands)) |target| {
-                xrefs.addXref(inst.address, target, .data_write) catch {};
+                try xrefs.addXref(inst.address, target, .data_write);
             }
         }
     }
@@ -891,7 +891,7 @@ pub fn disassembleDocumentLeanX86_64(
 /// Parse a hex address from operand text (e.g., "#0x100001234" or "0x100001234").
 fn parseAddress(operands: []const u8) ?u64 {
     // Look for hex address pattern
-    if (std.mem.indexOf(u8, operands, "0x")) |idx| {
+    if (std.mem.find(u8, operands, "0x")) |idx| {
         const hex_start = idx + 2;
         var hex_end = hex_start;
         while (hex_end < operands.len and isHexDigit(operands[hex_end])) {
@@ -1022,7 +1022,7 @@ test "x86 lean sweep stops at truncated or unsupported instruction boundary" {
     defer xrefs.deinit();
     try std.testing.expectEqual(@as(usize, 1), try leanSweepX86(&.{ 0x90, 0xe8, 0, 0 }, 0, 100, 0x1000, &xrefs, &.{}));
     try std.testing.expectEqual(@as(usize, 1), try leanSweepX86(&.{ 0x90, 0x67, 0x8b, 0, 0xe8, 0, 0, 0, 0 }, 0, 9, 0x1000, &xrefs, &.{}));
-    try std.testing.expectEqual(@as(usize, 0), xrefs.refs_from.count());
+    try std.testing.expectEqual(@as(usize, 0), xrefs.count());
 }
 
 test "x86 lean sweep never treats unknown opcode operands as instructions" {
@@ -1032,7 +1032,7 @@ test "x86 lean sweep never treats unknown opcode operands as instructions" {
     // E8 followed by enough bytes to fabricate a CALL if scanning resumes.
     const bytes = [_]u8{ 0x90, 0x69, 0xc0, 0xe8, 0, 0, 0, 0, 0xc3 };
     try std.testing.expectEqual(@as(usize, 1), try leanSweepX86(&bytes, 0, bytes.len, 0x1000, &xrefs, &.{}));
-    try std.testing.expectEqual(@as(usize, 0), xrefs.refs_from.count());
+    try std.testing.expectEqual(@as(usize, 0), xrefs.count());
 }
 
 test "ARM64 lean sweep records TBZ TBNZ signed targets" {
@@ -1055,4 +1055,21 @@ test "ARM64 lean sweep records TBZ TBNZ signed targets" {
         try t.expectEqual(target, refs[0].to);
         try t.expectEqual(types.XrefType.jump, refs[0].xref_type);
     }
+}
+
+test "decoded instruction sweep propagates xref allocation failure" {
+    const t = std.testing;
+    var failing = t.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
+    var xrefs = xref_mod.XrefTracker.init(failing.allocator(), t.io);
+    defer xrefs.deinit();
+    const mock = struct {
+        fn decode(bytes: []const u8, address: u64) types.Instruction {
+            const ops = "0x1800";
+            var inst = types.Instruction{ .address = address, .bytes = bytes, .mnemonic = "bl", .operands = "", .operands_len = ops.len, .size = 4 };
+            @memcpy(inst.operands_buf[0..ops.len], ops);
+            return inst;
+        }
+    };
+    try t.expectError(error.OutOfMemory, disassembleSection(t.allocator, &.{ 0, 0, 0, 0 }, 0, 0x1000, 4, mock.decode, &xrefs, 4));
+    try t.expectEqual(@as(usize, 0), xrefs.count());
 }

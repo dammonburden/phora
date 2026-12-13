@@ -268,7 +268,7 @@ fn buildCfgWithTables(
                     for (tables) |table| {
                         if (table.branch_addr != current) continue;
                         for (table.cases) |case| {
-                            if (std.mem.indexOfScalar(u64, successors_list.items, case.target) != null) continue;
+                            if (std.mem.findScalar(u64, successors_list.items, case.target) != null) continue;
                             try edges.append(.{ .from = block_start, .to = case.target, .edge_type = .unconditional });
                             try successors_list.append(case.target);
                         }
@@ -276,7 +276,7 @@ fn buildCfgWithTables(
                 }
                 if (conditional and next < proc_end) {
                     try edges.append(.{ .from = block_start, .to = next, .edge_type = .branch_false });
-                    if (std.mem.indexOfScalar(u64, successors_list.items, next) == null)
+                    if (std.mem.findScalar(u64, successors_list.items, next) == null)
                         try successors_list.append(next);
                 }
                 break;
@@ -311,7 +311,7 @@ fn buildCfgWithTables(
         if (!pred_entry.found_existing)
             pred_entry.value_ptr.* = std.array_list.Managed(u64).init(allocator);
         // A conditional branch can have the same true/false destination.
-        if (std.mem.indexOfScalar(u64, pred_entry.value_ptr.items, edge.from) == null)
+        if (std.mem.findScalar(u64, pred_entry.value_ptr.items, edge.from) == null)
             try pred_entry.value_ptr.append(edge.from);
     }
     for (blocks.items) |*block| {
@@ -440,11 +440,11 @@ fn rebuildAdjacency(
     for (edges) |edge| {
         if (indices.get(edge.from)) |idx| {
             const list = &lists[idx * 2];
-            if (std.mem.indexOfScalar(u64, list.items, edge.to) == null) try list.append(edge.to);
+            if (std.mem.findScalar(u64, list.items, edge.to) == null) try list.append(edge.to);
         }
         if (indices.get(edge.to)) |idx| {
             const list = &lists[idx * 2 + 1];
-            if (std.mem.indexOfScalar(u64, list.items, edge.from) == null) try list.append(edge.from);
+            if (std.mem.findScalar(u64, list.items, edge.from) == null) try list.append(edge.from);
         }
     }
     const rebuilt = try allocator.alloc(types.BasicBlock, blocks.len);

@@ -92,7 +92,7 @@ test "JSON states bit semantics and before write source phase" {
     defer output.deinit();
     try writeJsonMember(&output.writer, 0x1300014c);
     for ([_][]const u8{ "\"field_width_bits\":1", "\"extension\":\"signed\"", "\"w_write_zero_extends_x\":true", "\"flags_written\":false", "\"source_read_phase\":\"before_destination_update\"", "signed one-bit field yields all ones" }) |needle|
-        try std.testing.expect(std.mem.indexOf(u8, output.written(), needle) != null);
+        try std.testing.expect(std.mem.find(u8, output.written(), needle) != null);
     const length = output.written().len;
     try writeJsonMember(&output.writer, 0x1301014c);
     try std.testing.expectEqual(length, output.written().len);

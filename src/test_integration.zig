@@ -22,6 +22,9 @@ const test_io = std.testing.io;
 
 test {
     _ = @import("test_evidence.zig");
+    // Reference tools.zig in a test block so Zig collects its embedded tests.
+    _ = @import("tools.zig");
+    _ = @import("test_project_lifecycle.zig");
 }
 
 const test_fs = struct {
@@ -40,10 +43,6 @@ const test_fs = struct {
             };
         }
 
-        fn writeAll(self: File, bytes: []const u8) !void {
-            try self.file.writeStreamingAll(test_io, bytes);
-        }
-
         fn stat(self: File) !std.Io.File.Stat {
             return self.file.stat(test_io);
         }
@@ -52,14 +51,6 @@ const test_fs = struct {
     const Cwd = struct {
         fn openFile(_: Cwd, path: []const u8, options: std.Io.Dir.OpenFileOptions) !File {
             return .{ .file = try std.Io.Dir.cwd().openFile(test_io, path, options) };
-        }
-
-        fn createFile(_: Cwd, path: []const u8, options: std.Io.Dir.CreateFileOptions) !File {
-            return .{ .file = try std.Io.Dir.cwd().createFile(test_io, path, options) };
-        }
-
-        fn deleteFile(_: Cwd, path: []const u8) !void {
-            try std.Io.Dir.cwd().deleteFile(test_io, path);
         }
     };
 
@@ -70,14 +61,10 @@ const test_fs = struct {
     fn openFileAbsolute(path: []const u8, options: std.Io.Dir.OpenFileOptions) !File {
         return .{ .file = try std.Io.Dir.openFileAbsolute(test_io, path, options) };
     }
-
-    fn createFileAbsolute(path: []const u8, options: std.Io.Dir.CreateFileOptions) !File {
-        return .{ .file = try std.Io.Dir.createFileAbsolute(test_io, path, options) };
-    }
 };
 
 fn openFixturePath(path: []const u8) !test_fs.File {
-    if (std.fs.path.isAbsolute(path)) {
+    if (std.Io.Dir.path.isAbsolute(path)) {
         return test_fs.openFileAbsolute(path, .{});
     }
     return test_fs.cwd().openFile(path, .{});
@@ -819,7 +806,7 @@ test "annotate rejects out-of-segment address" {
     // Must be rejected with an error
     try testing.expect(result.is_error);
     // Error message should mention "outside"
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "outside") != null);
+    try testing.expect(std.mem.find(u8, result.json_response, "outside") != null);
 }
 
 test "mark_data_type rejects out-of-segment address" {
@@ -850,7 +837,7 @@ test "mark_data_type rejects out-of-segment address" {
     const result = try tools.dispatch(ctx, "mark_data_type", params);
     // Must be rejected
     try testing.expect(result.is_error);
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "outside") != null);
+    try testing.expect(std.mem.find(u8, result.json_response, "outside") != null);
 }
 
 // ============================================================================
@@ -912,7 +899,7 @@ test "annotate rejects __PAGEZERO address" {
 
     const result = try tools.dispatch(ctx, "annotate", annotate_params);
     try testing.expect(result.is_error);
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "outside") != null);
+    try testing.expect(std.mem.find(u8, result.json_response, "outside") != null);
 }
 
 test "mark_data_type rejects __PAGEZERO address" {
@@ -934,7 +921,7 @@ test "mark_data_type rejects __PAGEZERO address" {
 
     const result = try tools.dispatch(ctx, "mark_data_type", params);
     try testing.expect(result.is_error);
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "outside") != null);
+    try testing.expect(std.mem.find(u8, result.json_response, "outside") != null);
 }
 
 test "rebase then annotate set_name succeeds on valid address" {
@@ -1029,7 +1016,7 @@ test "rebase then mark_data_type rejects invalid address" {
 
     const result = try tools.dispatch(ctx, "mark_data_type", params);
     try testing.expect(result.is_error);
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "outside") != null);
+    try testing.expect(std.mem.find(u8, result.json_response, "outside") != null);
 }
 
 // ============================================================================
@@ -1053,11 +1040,11 @@ test "v7.6.0 — get_hardening_report returns structured report" {
 
     const result = try tools.dispatch(ctx, "get_hardening_report", params);
     try testing.expect(!result.is_error);
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "\"nx\"") != null);
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "\"pie\"") != null);
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "\"relro\"") != null);
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "\"canaries\"") != null);
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "\"format\"") != null);
+    try testing.expect(std.mem.find(u8, result.json_response, "\"nx\"") != null);
+    try testing.expect(std.mem.find(u8, result.json_response, "\"pie\"") != null);
+    try testing.expect(std.mem.find(u8, result.json_response, "\"relro\"") != null);
+    try testing.expect(std.mem.find(u8, result.json_response, "\"canaries\"") != null);
+    try testing.expect(std.mem.find(u8, result.json_response, "\"format\"") != null);
 }
 
 test "v7.6.0 — auto-pick doc_id with single loaded document" {
@@ -1075,7 +1062,7 @@ test "v7.6.0 — auto-pick doc_id with single loaded document" {
     // Call get_segments WITHOUT doc_id — should auto-pick the single loaded doc
     const result = try tools.dispatch(ctx, "get_segments", .null);
     try testing.expect(!result.is_error);
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "__TEXT") != null);
+    try testing.expect(std.mem.find(u8, result.json_response, "__TEXT") != null);
 }
 
 test "v7.6.0 — read_bytes accepts length > 4096" {
@@ -1117,7 +1104,7 @@ test "v7.6.0 — x86_64 pipeline loads and analyzes" {
 
     const load_result = tools.dispatch(ctx, "load_binary", load_params) catch return;
     try testing.expect(!load_result.is_error);
-    try testing.expect(std.mem.indexOf(u8, load_result.json_response, "x86_64") != null);
+    try testing.expect(std.mem.find(u8, load_result.json_response, "x86_64") != null);
 
     // Verify procedures were detected
     var search_params = std.json.Value{ .object = std.json.ObjectMap.empty };
@@ -1127,7 +1114,7 @@ test "v7.6.0 — x86_64 pipeline loads and analyzes" {
 
     const search_result = tools.dispatch(ctx, "search", search_params) catch return;
     try testing.expect(!search_result.is_error);
-    try testing.expect(std.mem.indexOf(u8, search_result.json_response, "\"total_count\"") != null);
+    try testing.expect(std.mem.find(u8, search_result.json_response, "\"total_count\"") != null);
 }
 
 test "v7.6.0 — tool count is 32" {
@@ -1191,35 +1178,36 @@ fn capHasCategory(s: []const u8, want: []const u8) bool {
     return false;
 }
 
-test "v7.16 — modern app-surface categories fire on real markers" {
+test "v7.16 modern app-surface categories recognize synthetic markers" {
+    // Keep the recognized prefixes and use invented names for the fixtures.
     // telemetry_event
-    try testing.expect(capHasCategory("tengu_startup_complete", "telemetry_event"));
-    try testing.expect(capHasCategory("posthog_capture", "telemetry_event"));
+    try testing.expect(capHasCategory("tengu_fixture_event", "telemetry_event"));
+    try testing.expect(capHasCategory("posthog_fixture_event", "telemetry_event"));
     // env_toggle
-    try testing.expect(capHasCategory("CLAUDE_CODE_SAFE_MODE", "env_toggle"));
-    try testing.expect(capHasCategory("DISABLE_AUTOUPDATER", "env_toggle"));
-    try testing.expect(capHasCategory("ELECTRON_RUN_AS_NODE", "env_toggle"));
+    try testing.expect(capHasCategory("CLAUDE_CODE_TEST_FLAG", "env_toggle"));
+    try testing.expect(capHasCategory("DISABLE_TEST_FEATURE", "env_toggle"));
+    try testing.expect(capHasCategory("ELECTRON_TEST_FLAG", "env_toggle"));
     // model_id
-    try testing.expect(capHasCategory("claude-fable-5", "model_id"));
-    try testing.expect(capHasCategory("claude-opus-4-8", "model_id"));
-    try testing.expect(capHasCategory("gpt-4o", "model_id"));
+    try testing.expect(capHasCategory("claude-example-1", "model_id"));
+    try testing.expect(capHasCategory("claude-example-2-3", "model_id"));
+    try testing.expect(capHasCategory("gpt-example-1a", "model_id"));
     // mcp_tool
-    try testing.expect(capHasCategory("mcp__phora__load_binary", "mcp_tool"));
+    try testing.expect(capHasCategory("mcp__example__test_tool", "mcp_tool"));
     // oauth_scope
-    try testing.expect(capHasCategory("user:inference", "oauth_scope"));
-    try testing.expect(capHasCategory("org:read", "oauth_scope"));
+    try testing.expect(capHasCategory("fixture:inference", "oauth_scope"));
+    try testing.expect(capHasCategory("org:fixture", "oauth_scope"));
     // api_path
-    try testing.expect(capHasCategory("/api/organizations/%s/completion", "api_path"));
-    try testing.expect(capHasCategory("/v1/messages", "api_path"));
+    try testing.expect(capHasCategory("/api/examples/%s/items", "api_path"));
+    try testing.expect(capHasCategory("/v1/fixtures", "api_path"));
 }
 
-test "v7.16 — modern app-surface categories reject false positives" {
+test "v7.16 modern app-surface categories reject false positives" {
     // env_toggle must not match prose or non-env-shaped tokens
     try testing.expect(!capHasCategory("Please ENABLE the feature in settings", "env_toggle"));
-    try testing.expect(!capHasCategory("claude-code", "env_toggle"));
-    // model_id needs a digit — a product/surface name without one is not a model
-    try testing.expect(!capHasCategory("claude-coworker", "model_id"));
-    try testing.expect(!capHasCategory("claude-community", "model_id"));
+    try testing.expect(!capHasCategory("claude-test-flag", "env_toggle"));
+    // A model ID needs a digit in addition to a recognized prefix.
+    try testing.expect(!capHasCategory("claude-example", "model_id"));
+    try testing.expect(!capHasCategory("gpt-example", "model_id"));
     // oauth_scope must reject C++ scope resolution, drive letters, timestamps, URLs
     try testing.expect(!capHasCategory("std::vector", "oauth_scope"));
     try testing.expect(!capHasCategory("C:/Windows", "oauth_scope"));
@@ -1256,9 +1244,9 @@ test "v7.16 — release_diff produces new-only headlines + changelog tagging" {
     // Valid JSON + the expected shape; ssh has credential/crypto markers ls lacks.
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, rd.json_response, .{});
     defer parsed.deinit();
-    try testing.expect(std.mem.indexOf(u8, rd.json_response, "\"headlines\":[") != null);
-    try testing.expect(std.mem.indexOf(u8, rd.json_response, "\"lens\":\"new_only\"") != null);
-    try testing.expect(std.mem.indexOf(u8, rd.json_response, "\"category\":\"credential\"") != null);
+    try testing.expect(std.mem.find(u8, rd.json_response, "\"headlines\":[") != null);
+    try testing.expect(std.mem.find(u8, rd.json_response, "\"lens\":\"new_only\"") != null);
+    try testing.expect(std.mem.find(u8, rd.json_response, "\"category\":\"credential\"") != null);
 }
 
 test "v7.16 — read_bytes accepts a raw file_offset" {
@@ -1282,15 +1270,15 @@ test "v7.16 — read_bytes accepts a raw file_offset" {
     // Response is valid JSON and echoes the file_offset + an 8-byte read.
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, rb.json_response, .{});
     defer parsed.deinit();
-    try testing.expect(std.mem.indexOf(u8, rb.json_response, "\"file_offset\":0") != null);
-    try testing.expect(std.mem.indexOf(u8, rb.json_response, "\"length\":8") != null);
+    try testing.expect(std.mem.find(u8, rb.json_response, "\"file_offset\":0") != null);
+    try testing.expect(std.mem.find(u8, rb.json_response, "\"length\":8") != null);
 }
 
-test "v7.16 — detectBundleStrings is bounded and streams packed segments" {
+test "v7.16 detectBundleStrings is bounded and streams packed segments" {
     const allocator = testing.allocator;
 
     // A synthetic __BUN section with several printable runs separated by NULs.
-    const data = "tengu_alpha\x00CLAUDE_CODE_X\x00claude-fable-5\x00zz\x00/api/v1/x\x00";
+    const data = "fixture_event\x00ENABLE_TEST\x00sample-model-1\x00zz\x00/api/v1/x\x00";
     var sections = [_]types.Section{.{ .name = "__bundle", .start = 0x1000, .length = data.len, .file_offset = 0 }};
     var segments = [_]types.Segment{.{
         .name = "__BUN",
@@ -1312,9 +1300,9 @@ test "v7.16 — detectBundleStrings is bounded and streams packed segments" {
 
     var full = try strings_mod.detectBundleStrings(allocator, &doc, 3, 1000);
     defer full.deinit();
-    // tengu_alpha, CLAUDE_CODE_X, claude-fable-5, /api/v1/x  (zz is < 3 chars)
-    try testing.expectEqual(@as(usize, 4), full.items.len);
-    try testing.expectEqualStrings("tengu_alpha", full.items[0].value);
+    const expected = [_][]const u8{ "fixture_event", "ENABLE_TEST", "sample-model-1", "/api/v1/x" };
+    try testing.expectEqual(expected.len, full.items.len);
+    for (expected, full.items) |value, item| try testing.expectEqualStrings(value, item.value);
 }
 
 // ============================================================================
@@ -1365,7 +1353,7 @@ test "PLT fix — callers_of import resolves through stub" {
     const result = tools.dispatch(ctx, "search", params) catch return;
     try testing.expect(!result.is_error);
     // Should have non-zero results (strcmp is heavily used in /bin/ls)
-    const has_results = std.mem.indexOf(u8, result.json_response, "\"total_count\":0") == null;
+    const has_results = std.mem.find(u8, result.json_response, "\"total_count\":0") == null;
     if (!has_results) {
         if (!builtin.is_test) std.debug.print("callers_of _strcmp still 0 — stub mapping may not match\n", .{});
     }
@@ -1398,17 +1386,17 @@ test "x86_64 pack — no ARM64 garble in instruction evidence" {
     try testing.expect(!result.is_error);
 
     // Must NOT contain ARM64 garble like "sve", "udf" instructions
-    const has_sve = std.mem.indexOf(u8, result.json_response, "= sve") != null;
-    const has_udf = std.mem.indexOf(u8, result.json_response, "= udf") != null;
+    const has_sve = std.mem.find(u8, result.json_response, "= sve") != null;
+    const has_udf = std.mem.find(u8, result.json_response, "= udf") != null;
     if (has_sve or has_udf) {
         if (!builtin.is_test) std.debug.print("FAIL: x86_64 pack still contains ARM64 garble\n", .{});
         try testing.expect(false);
     }
 
     // Should contain x86_64 disassembly (push, mov, sub, etc.)
-    const has_x86 = std.mem.indexOf(u8, result.json_response, "push") != null or
-        std.mem.indexOf(u8, result.json_response, "mov") != null or
-        std.mem.indexOf(u8, result.json_response, "sub") != null;
+    const has_x86 = std.mem.find(u8, result.json_response, "push") != null or
+        std.mem.find(u8, result.json_response, "mov") != null or
+        std.mem.find(u8, result.json_response, "sub") != null;
     if (has_x86) {
         // Perfect — x86_64 disassembly fallback is working
     }
@@ -1444,8 +1432,8 @@ test "zerofill sections return zeros, not file bytes" {
     const result = try tools.dispatch(ctx, "read_bytes", params);
     try testing.expect(!result.is_error);
     // Hex output should be all zeros, not the Mach-O magic (cf fa ed fe ...)
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "cf fa ed fe") == null);
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "00 00 00 00") != null);
+    try testing.expect(std.mem.find(u8, result.json_response, "cf fa ed fe") == null);
+    try testing.expect(std.mem.find(u8, result.json_response, "00 00 00 00") != null);
 }
 
 test "raw file — synthetic segment appears in get_segments" {
@@ -1467,8 +1455,8 @@ test "raw file — synthetic segment appears in get_segments" {
     try seg_params.object.put(std.heap.page_allocator, "doc_id", std.json.Value{ .integer = 1 });
     const seg_result = try tools.dispatch(ctx, "get_segments", seg_params);
     try testing.expect(!seg_result.is_error);
-    try testing.expect(std.mem.indexOf(u8, seg_result.json_response, "\"raw\"") != null);
-    try testing.expect(std.mem.indexOf(u8, seg_result.json_response, "\"entropy\"") != null);
+    try testing.expect(std.mem.find(u8, seg_result.json_response, "\"raw\"") != null);
+    try testing.expect(std.mem.find(u8, seg_result.json_response, "\"entropy\"") != null);
 
     // read_bytes at address 0 should work via the synthetic segment (no fallback needed)
     var rb_params = std.json.Value{ .object = std.json.ObjectMap.empty };
@@ -1477,7 +1465,7 @@ test "raw file — synthetic segment appears in get_segments" {
     try rb_params.object.put(std.heap.page_allocator, "length", std.json.Value{ .integer = 32 });
     const rb_result = try tools.dispatch(ctx, "read_bytes", rb_params);
     try testing.expect(!rb_result.is_error);
-    try testing.expect(std.mem.indexOf(u8, rb_result.json_response, "\"raw\"") != null);
+    try testing.expect(std.mem.find(u8, rb_result.json_response, "\"raw\"") != null);
 }
 
 // ============================================================================
@@ -1605,7 +1593,7 @@ test "B8: matured IR names proven stable stack slots through the tool API" {
     for (words, 0..) |word, i| std.mem.writeInt(u32, data[i * 4 ..][0..4], word, .little);
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "stable-stack", .data = &data });
     const path = try tmp.dir.realPathFileAlloc(std.testing.io, "stable-stack", allocator);
-    const params_text = try std.fmt.allocPrint(allocator, "{{\"path\":\"{s}\",\"options\":{{\"arch\":\"arm64\",\"base\":4096,\"entry\":4096}}}}", .{path});
+    const params_text = try allocator.print("{{\"path\":\"{s}\",\"options\":{{\"arch\":\"arm64\",\"base\":4096,\"entry\":4096}}}}", .{path});
     var store = tools.DocumentStore.init(allocator, std.testing.io);
     const ctx = tools.ToolContext{ .io = std.testing.io, .store = &store, .session_id = "stable-stack", .allocator = allocator };
     const load_params = try std.json.parseFromSlice(std.json.Value, allocator, params_text, .{});
@@ -1647,7 +1635,7 @@ test "B9: raw ARM64 calls retain unknown argument evidence through the tool API"
     std.mem.writeInt(u32, data[64..][0..4], 0xd65f03c0, .little); // callee ret
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "unknown-call-args", .data = &data });
     const path = try tmp.dir.realPathFileAlloc(std.testing.io, "unknown-call-args", allocator);
-    const params_text = try std.fmt.allocPrint(allocator, "{{\"path\":\"{s}\",\"options\":{{\"arch\":\"arm64\",\"base\":4096,\"entry\":4096}}}}", .{path});
+    const params_text = try allocator.print("{{\"path\":\"{s}\",\"options\":{{\"arch\":\"arm64\",\"base\":4096,\"entry\":4096}}}}", .{path});
     var store = tools.DocumentStore.init(allocator, std.testing.io);
     defer store.deinit();
     const ctx = tools.ToolContext{ .io = std.testing.io, .store = &store, .session_id = "unknown-call-args", .allocator = allocator };
@@ -1721,7 +1709,7 @@ test "B10 (v7.9.3 W3.3): stack_slot + reg_to_var coexist on /usr/sbin/sshd — n
     for (candidates.items) |addr| {
         var params = std.json.Value{ .object = std.json.ObjectMap.empty };
         try params.object.put(std.heap.page_allocator, "doc_id", std.json.Value{ .integer = 1 });
-        const hex_addr = try std.fmt.allocPrint(allocator, "0x{x}", .{addr});
+        const hex_addr = try allocator.print("0x{x}", .{addr});
         try params.object.put(std.heap.page_allocator, "addresses", std.json.Value{ .string = hex_addr });
         const result = tools.dispatch(setup.ctx, "lift", params) catch continue;
         if (result.is_error) continue;
@@ -1729,7 +1717,7 @@ test "B10 (v7.9.3 W3.3): stack_slot + reg_to_var coexist on /usr/sbin/sshd — n
         const body = result.json_response;
         if (!found_stack_slot) {
             var idx: usize = 0;
-            while (std.mem.indexOfPos(u8, body, idx, "stack_")) |pos| {
+            while (std.mem.findPos(u8, body, idx, "stack_")) |pos| {
                 const after = pos + "stack_".len;
                 if (after < body.len and std.ascii.isDigit(body[after])) {
                     found_stack_slot = true;
@@ -1742,8 +1730,8 @@ test "B10 (v7.9.3 W3.3): stack_slot + reg_to_var coexist on /usr/sbin/sshd — n
         // JSON envelope itself never contains `[sp` — only IR output
         // could emit it — so a direct substring search is a valid end-to-end
         // signal that the stack_slot pass consumed every sp-relative addr.
-        const has_raw_sp_plus = std.mem.indexOf(u8, body, "[sp+") != null;
-        const has_raw_sp_minus = std.mem.indexOf(u8, body, "[sp-") != null;
+        const has_raw_sp_plus = std.mem.find(u8, body, "[sp+") != null;
+        const has_raw_sp_minus = std.mem.find(u8, body, "[sp-") != null;
         if (!has_raw_sp_plus and !has_raw_sp_minus) {
             found_clean_body = true;
         }
@@ -1780,13 +1768,10 @@ test "B11 (v7.9.3 W3.4): writers_of finds lui+sw pair on synthesized MIPS32" {
         0x08, 0x00, 0xE0, 0x03, // jr  $ra
         0x00, 0x00, 0x00, 0x00, // nop
     };
-    const path = "/tmp/phora_test_mips_writer.bin";
-    {
-        const f = try test_fs.createFileAbsolute(path, .{ .truncate = true });
-        defer f.close();
-        try f.writeAll(&bytes);
-    }
-    defer test_fs.cwd().deleteFile(path) catch {};
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(test_io, .{ .sub_path = "writer.bin", .data = &bytes });
+    const path = try tmp.dir.realPathFileAlloc(test_io, "writer.bin", allocator);
 
     var opts = std.json.Value{ .object = std.json.ObjectMap.empty };
     try opts.object.put(std.heap.page_allocator, "arch", std.json.Value{ .string = "mips32" });
@@ -1803,10 +1788,10 @@ test "B11 (v7.9.3 W3.4): writers_of finds lui+sw pair on synthesized MIPS32" {
     try testing.expect(!result.is_error);
     // Expect at least one writer result. The "writer" type tag is emitted
     // by findWritersOf; total_count should be >= 1.
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "\"writer\"") != null);
+    try testing.expect(std.mem.find(u8, result.json_response, "\"writer\"") != null);
     // The sw is at offset +4 from the segment start, which after base override
     // is 0x80010004. That address should appear in the hit list.
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "0x80010004") != null);
+    try testing.expect(std.mem.find(u8, result.json_response, "0x80010004") != null);
 }
 
 test "B12 (v7.9.3 W3.5): writers_of finds adrp+str pair on synthesized ARM64" {
@@ -1829,13 +1814,10 @@ test "B12 (v7.9.3 W3.5): writers_of finds adrp+str pair on synthesized ARM64" {
         0xC0, 0x03, 0x5F, 0xD6, // ret
         0x1F, 0x20, 0x03, 0xD5, // nop
     };
-    const path = "/tmp/phora_test_arm64_writer.bin";
-    {
-        const f = try test_fs.createFileAbsolute(path, .{ .truncate = true });
-        defer f.close();
-        try f.writeAll(&bytes);
-    }
-    defer test_fs.cwd().deleteFile(path) catch {};
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(test_io, .{ .sub_path = "writer.bin", .data = &bytes });
+    const path = try tmp.dir.realPathFileAlloc(test_io, "writer.bin", allocator);
 
     var opts = std.json.Value{ .object = std.json.ObjectMap.empty };
     try opts.object.put(std.heap.page_allocator, "arch", std.json.Value{ .string = "arm64" });
@@ -1850,9 +1832,9 @@ test "B12 (v7.9.3 W3.5): writers_of finds adrp+str pair on synthesized ARM64" {
 
     const result = try tools.dispatch(setup.ctx, "search", params);
     try testing.expect(!result.is_error);
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "\"writer\"") != null);
+    try testing.expect(std.mem.find(u8, result.json_response, "\"writer\"") != null);
     // The str is at +4 from the segment start; after base override, 0x100000004.
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "0x100000004") != null);
+    try testing.expect(std.mem.find(u8, result.json_response, "0x100000004") != null);
 }
 
 test "B13 (v7.9.3 W3.6): writers_of finds mov [rip+disp32], rax on synthesized x86_64" {
@@ -1871,13 +1853,10 @@ test "B13 (v7.9.3 W3.6): writers_of finds mov [rip+disp32], rax on synthesized x
         0x48, 0x89, 0x05, 0x40, 0x00, 0x00, 0x00, // mov [rip+0x40], rax
         0xC3, // ret
     };
-    const path = "/tmp/phora_test_x86_64_writer.bin";
-    {
-        const f = try test_fs.createFileAbsolute(path, .{ .truncate = true });
-        defer f.close();
-        try f.writeAll(&bytes);
-    }
-    defer test_fs.cwd().deleteFile(path) catch {};
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(test_io, .{ .sub_path = "writer.bin", .data = &bytes });
+    const path = try tmp.dir.realPathFileAlloc(test_io, "writer.bin", allocator);
 
     var opts = std.json.Value{ .object = std.json.ObjectMap.empty };
     try opts.object.put(std.heap.page_allocator, "arch", std.json.Value{ .string = "x86_64" });
@@ -1892,9 +1871,9 @@ test "B13 (v7.9.3 W3.6): writers_of finds mov [rip+disp32], rax on synthesized x
 
     const result = try tools.dispatch(setup.ctx, "search", params);
     try testing.expect(!result.is_error);
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "\"writer\"") != null);
+    try testing.expect(std.mem.find(u8, result.json_response, "\"writer\"") != null);
     // The mov is at the segment start; after base override, 0x400000.
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "0x400000") != null);
+    try testing.expect(std.mem.find(u8, result.json_response, "0x400000") != null);
 }
 
 // ============================================================================
@@ -2005,9 +1984,9 @@ test "v7.10 — pattern hit produces ranked candidate with pattern_match in why"
         const src = w.object.get("source").?.string;
         const txt = w.object.get("text").?.string;
         if (std.mem.eql(u8, src, "string_ref") or std.mem.eql(u8, src, "import_call")) {
-            if (std.mem.indexOf(u8, txt, "pattern") != null) saw_pattern_source = true;
+            if (std.mem.find(u8, txt, "pattern") != null) saw_pattern_source = true;
         }
-        if (std.mem.indexOf(u8, txt, "pattern") != null) saw_pattern_text = true;
+        if (std.mem.find(u8, txt, "pattern") != null) saw_pattern_text = true;
     }
     try testing.expect(saw_pattern_source or saw_pattern_text);
 }
@@ -2057,7 +2036,7 @@ test "v7.10 — visited downranks previously-top candidate" {
     for (frontier2.items) |item| {
         const addr_str = item.object.get("address").?.string;
         // Address is hex — quick contains check for "1000".
-        if (std.mem.indexOf(u8, addr_str, "1000") != null) {
+        if (std.mem.find(u8, addr_str, "1000") != null) {
             found_in_2 = true;
             score_in_2 = item.object.get("score").?.integer;
             break;
@@ -2091,12 +2070,14 @@ test "v7.10 — determinism: two calls with identical inputs produce same JSON" 
     try testing.expect(!ra.is_error);
     try testing.expect(!rb.is_error);
 
-    // Both responses include elapsed_ms (inner meta) + execution_time_ms
-    // (outer wrapper) which can vary between calls. Normalize both before
-    // comparing — everything else (frontier[] order, score, why[] order, etc.)
-    // must be byte-identical for a deterministic planner.
+    // Check the new cache metadata separately. The planner output must
+    // remain byte-identical, including ordering, scores and reasons.
+    const cache_marker = ",\"cache_hit\":true";
+    try testing.expect(std.mem.find(u8, ra.json_response, cache_marker) == null);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, rb.json_response, cache_marker));
+    const warm = try std.mem.replaceOwned(u8, allocator, rb.json_response, cache_marker, "");
     const norm_a = try replaceTimingFields(allocator, ra.json_response);
-    const norm_b = try replaceTimingFields(allocator, rb.json_response);
+    const norm_b = try replaceTimingFields(allocator, warm);
     try testing.expectEqualStrings(norm_a, norm_b);
 }
 
@@ -2137,7 +2118,7 @@ test "v7.10 — parallel_batches respects max_batch" {
     var i: u64 = 0;
     while (i < 7) : (i += 1) {
         const addr: u64 = 0x10000 + i * 0x1000;
-        const name = try std.fmt.allocPrint(allocator, "extra_session_proc_{d}", .{i});
+        const name = try allocator.print("extra_session_proc_{d}", .{i});
         try entry.db.addProcedure(.{ .entry = addr, .size = 32, .name = name });
         try entry.db.addSymbol(addr, name);
     }
@@ -2185,14 +2166,14 @@ test "B14 (v7.11 W1): instructions blob is <=2000 bytes" {
     const source = try file.readToEndAlloc(allocator, 4 * 1024 * 1024);
 
     const needle = "\"instructions\":\"";
-    const start = std.mem.indexOf(u8, source, needle) orelse {
+    const start = std.mem.find(u8, source, needle) orelse {
         if (!builtin.is_test) std.debug.print("instructions blob not found in source\n", .{});
         return error.TestUnexpectedResult;
     };
     // Find the closing `"` — assume no escaped quotes inside the JSON string,
     // which matches the rewritten v7.11 blob.
     const after = start + needle.len;
-    const end_rel = std.mem.indexOfScalar(u8, source[after..], '"') orelse return error.TestUnexpectedResult;
+    const end_rel = std.mem.findScalar(u8, source[after..], '"') orelse return error.TestUnexpectedResult;
     const total_len = needle.len + end_rel + 1; // include the closing quote
     // Safety margin under the 2 KiB cap.
     try testing.expect(total_len <= 2000);
@@ -2243,16 +2224,12 @@ test "B16 (v7.11 W2): raw load with options.base + options.entry honors override
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    // Synthesize a 256-byte raw blob and write it to a tmp file.
-    const tmp_path = "/tmp/phora_b16_raw.bin";
-    {
-        const f = try test_fs.cwd().createFile(tmp_path, .{});
-        defer f.close();
-        var buf: [256]u8 = undefined;
-        for (&buf, 0..) |*c, i| c.* = @intCast(i & 0xFF);
-        try f.writeAll(&buf);
-    }
-    defer test_fs.cwd().deleteFile(tmp_path) catch {};
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [256]u8 = undefined;
+    for (&buf, 0..) |*c, i| c.* = @intCast(i & 0xFF);
+    try tmp.dir.writeFile(test_io, .{ .sub_path = "raw.bin", .data = &buf });
+    const tmp_path = try tmp.dir.realPathFileAlloc(test_io, "raw.bin", allocator);
 
     var store = tools.DocumentStore.init(allocator, std.testing.io);
     const ctx = tools.ToolContext{ .io = std.testing.io, .store = &store, .session_id = "test", .allocator = allocator };
@@ -2296,15 +2273,15 @@ test "B17 (v7.11 W3): start-here prompt is registered with required `path` arg" 
     const source = try file.readToEndAlloc(allocator, 4 * 1024 * 1024);
 
     // Verify the prompts list literal references "start-here" with required path.
-    const idx = std.mem.indexOf(u8, source, "\"name\":\"start-here\"") orelse {
+    const idx = std.mem.find(u8, source, "\"name\":\"start-here\"") orelse {
         if (!builtin.is_test) std.debug.print("start-here not found in prompts list\n", .{});
         return error.TestUnexpectedResult;
     };
     // Look for the `path` argument with required:true within the next 600 bytes.
     const window_end = @min(idx + 600, source.len);
     const window = source[idx..window_end];
-    try testing.expect(std.mem.indexOf(u8, window, "\"name\":\"path\"") != null);
-    try testing.expect(std.mem.indexOf(u8, window, "\"required\":true") != null);
+    try testing.expect(std.mem.find(u8, window, "\"name\":\"path\"") != null);
+    try testing.expect(std.mem.find(u8, window, "\"required\":true") != null);
 }
 
 test "B18 (v7.11 W3): start-here prompt body mentions load_binary AND get_remake_frontier" {
@@ -2318,17 +2295,17 @@ test "B18 (v7.11 W3): start-here prompt body mentions load_binary AND get_remake
     defer file.close();
     const source = try file.readToEndAlloc(allocator, 4 * 1024 * 1024);
 
-    const idx = std.mem.indexOf(u8, source, "\"start-here\"") orelse return error.TestUnexpectedResult;
+    const idx = std.mem.find(u8, source, "\"start-here\"") orelse return error.TestUnexpectedResult;
     // The template string for the start-here body lives in the prompt-builder
     // branch — search forward from the registration site.
-    const body_idx = std.mem.indexOf(u8, source[idx..], "Begin a Phora analysis session for") orelse {
+    const body_idx = std.mem.find(u8, source[idx..], "Begin a Phora analysis session for") orelse {
         if (!builtin.is_test) std.debug.print("start-here body template not found\n", .{});
         return error.TestUnexpectedResult;
     };
     const body_window_end = @min(idx + body_idx + 1500, source.len);
     const body_window = source[idx + body_idx .. body_window_end];
-    try testing.expect(std.mem.indexOf(u8, body_window, "load_binary") != null);
-    try testing.expect(std.mem.indexOf(u8, body_window, "get_remake_frontier") != null);
+    try testing.expect(std.mem.find(u8, body_window, "load_binary") != null);
+    try testing.expect(std.mem.find(u8, body_window, "get_remake_frontier") != null);
 }
 
 test "B19 (v7.12 W4): tool order — load_binary first, get_binary_context second" {
@@ -2412,10 +2389,10 @@ test "B21 (v7.12 W1): search string_refs finds adrp+add ARM64 reference in /bin/
         if (result.is_error) continue;
 
         // Must report code segment as fully_scanned via xref_index (W1 fix).
-        const has_xref_via = std.mem.indexOf(u8, result.json_response, "\"via\":\"xref_index\"") != null;
+        const has_xref_via = std.mem.find(u8, result.json_response, "\"via\":\"xref_index\"") != null;
 
         // total_count and procedure hits.
-        const tc_idx = std.mem.indexOf(u8, result.json_response, "\"total_count\":") orelse continue;
+        const tc_idx = std.mem.find(u8, result.json_response, "\"total_count\":") orelse continue;
         const after = result.json_response[tc_idx + "\"total_count\":".len ..];
         var num_end: usize = 0;
         while (num_end < after.len and after[num_end] >= '0' and after[num_end] <= '9') num_end += 1;
@@ -2451,8 +2428,8 @@ test "B22 (v7.12 W2): _ZN3RBX5Voice7StratusE classifies as cpp not rust" {
         try params.object.put(std.heap.page_allocator, "address_or_name", std.json.Value{ .string = "_ZN3RBX5Voice7StratusE" });
         const result = try tools.dispatch(setup.ctx, "get_demangled_name", params);
         try testing.expect(!result.is_error);
-        try testing.expect(std.mem.indexOf(u8, result.json_response, "\"language\":\"cpp\"") != null);
-        try testing.expect(std.mem.indexOf(u8, result.json_response, "\"language\":\"rust\"") == null);
+        try testing.expect(std.mem.find(u8, result.json_response, "\"language\":\"cpp\"") != null);
+        try testing.expect(std.mem.find(u8, result.json_response, "\"language\":\"rust\"") == null);
     }
 
     // Positive test: a legitimate legacy Rust mangling with $LT$/$GT$/hash
@@ -2463,7 +2440,7 @@ test "B22 (v7.12 W2): _ZN3RBX5Voice7StratusE classifies as cpp not rust" {
         try params.object.put(std.heap.page_allocator, "address_or_name", std.json.Value{ .string = "_ZN37_$LT$alloc..vec..Vec$LT$T$GT$$GT$3newE" });
         const result = try tools.dispatch(setup.ctx, "get_demangled_name", params);
         try testing.expect(!result.is_error);
-        try testing.expect(std.mem.indexOf(u8, result.json_response, "\"language\":\"rust\"") != null);
+        try testing.expect(std.mem.find(u8, result.json_response, "\"language\":\"rust\"") != null);
     }
 
     // Positive test: Rust hash-suffixed name must STILL classify as rust.
@@ -2473,7 +2450,7 @@ test "B22 (v7.12 W2): _ZN3RBX5Voice7StratusE classifies as cpp not rust" {
         try params.object.put(std.heap.page_allocator, "address_or_name", std.json.Value{ .string = "_ZN4core6option6unwrap17h1234567890abcdefE" });
         const result = try tools.dispatch(setup.ctx, "get_demangled_name", params);
         try testing.expect(!result.is_error);
-        try testing.expect(std.mem.indexOf(u8, result.json_response, "\"language\":\"rust\"") != null);
+        try testing.expect(std.mem.find(u8, result.json_response, "\"language\":\"rust\"") != null);
     }
 }
 
@@ -2490,7 +2467,7 @@ test "B28 (v7.12 W5): read_bytes hex_compact output is sub-3x raw size" {
 
     var params = std.json.Value{ .object = std.json.ObjectMap.empty };
     try params.object.put(std.heap.page_allocator, "doc_id", std.json.Value{ .integer = 1 });
-    const hex_addr = try std.fmt.allocPrint(allocator, "0x{x}", .{entry_addr});
+    const hex_addr = try allocator.print("0x{x}", .{entry_addr});
     try params.object.put(std.heap.page_allocator, "address", std.json.Value{ .string = hex_addr });
     try params.object.put(std.heap.page_allocator, "length", std.json.Value{ .integer = 1024 });
     try params.object.put(std.heap.page_allocator, "encoding", std.json.Value{ .string = "hex_compact" });
@@ -2505,16 +2482,16 @@ test "B28 (v7.12 W5): read_bytes hex_compact output is sub-3x raw size" {
     // Ensure no space appears between hex bytes — quick way is to find the
     // hex field and confirm it has no internal spaces.
     const hex_marker = "\"hex\":\"";
-    const hex_start = std.mem.indexOf(u8, result.json_response, hex_marker) orelse return error.TestUnexpectedResult;
+    const hex_start = std.mem.find(u8, result.json_response, hex_marker) orelse return error.TestUnexpectedResult;
     const after_hex = result.json_response[hex_start + hex_marker.len ..];
-    const hex_end = std.mem.indexOfScalar(u8, after_hex, '"') orelse return error.TestUnexpectedResult;
+    const hex_end = std.mem.findScalar(u8, after_hex, '"') orelse return error.TestUnexpectedResult;
     const hex_body = after_hex[0..hex_end];
-    try testing.expect(std.mem.indexOfScalar(u8, hex_body, ' ') == null);
+    try testing.expect(std.mem.findScalar(u8, hex_body, ' ') == null);
     // 1024 bytes * 2 chars per byte = 2048 hex chars exactly.
     try testing.expectEqual(@as(usize, 2048), hex_body.len);
 
     // hex_compact must NOT include the ASCII column.
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "\"ascii\":") == null);
+    try testing.expect(std.mem.find(u8, result.json_response, "\"ascii\":") == null);
 }
 
 test "B29 (v7.12 W5): read_bytes accepts length=65536" {
@@ -2539,7 +2516,7 @@ test "B29 (v7.12 W5): read_bytes accepts length=65536" {
 
     // Verify the exact available file length, including the raised cap.
     const len_marker = "\"length\":";
-    const len_idx = std.mem.indexOf(u8, result.json_response, len_marker) orelse return error.TestUnexpectedResult;
+    const len_idx = std.mem.find(u8, result.json_response, len_marker) orelse return error.TestUnexpectedResult;
     const after = result.json_response[len_idx + len_marker.len ..];
     var num_end: usize = 0;
     while (num_end < after.len and after[num_end] >= '0' and after[num_end] <= '9') num_end += 1;
@@ -2586,8 +2563,8 @@ test "B30 (v7.12 W3): compare include_changed surfaces top-level changed[] bucke
     try testing.expect(!result.is_error);
 
     // Top-level changed[] must be present.
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "\"changed\":[") != null);
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "\"changed_count\"") != null);
+    try testing.expect(std.mem.find(u8, result.json_response, "\"changed\":[") != null);
+    try testing.expect(std.mem.find(u8, result.json_response, "\"changed_count\"") != null);
 }
 
 test "B31 (v7.12 W4): get_binary_context auto picks full for caffeinate-sized synthetic" {
@@ -2616,7 +2593,7 @@ test "B31 (v7.12 W4): get_binary_context auto picks full for caffeinate-sized sy
     try testing.expect(!result.is_error);
 
     // Must surface the strategy field.
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "\"strategy\":") != null);
+    try testing.expect(std.mem.find(u8, result.json_response, "\"strategy\":") != null);
 }
 
 test "B32 (v7.12 W4): get_binary_context auto picks frontier for /bin/bash-sized binary" {
@@ -2640,7 +2617,7 @@ test "B32 (v7.12 W4): get_binary_context auto picks frontier for /bin/bash-sized
 
     // /bin/bash is ~1 MiB and has ~4000 procedures — auto must pick frontier
     // (delegated). The wrapper envelope sets strategy:"frontier (delegated)".
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "frontier") != null);
+    try testing.expect(std.mem.find(u8, result.json_response, "frontier") != null);
 }
 
 test "B33 (v7.12 W4): get_binary_context manifest mode runs without error" {
@@ -2658,11 +2635,11 @@ test "B33 (v7.12 W4): get_binary_context manifest mode runs without error" {
     const result = try tools.dispatch(setup.ctx, "get_binary_context", bp);
     try testing.expect(!result.is_error);
 
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "\"strategy\":\"manifest\"") != null);
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "\"imports_by_library\":[") != null);
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "\"capability_counts\":") != null);
+    try testing.expect(std.mem.find(u8, result.json_response, "\"strategy\":\"manifest\"") != null);
+    try testing.expect(std.mem.find(u8, result.json_response, "\"imports_by_library\":[") != null);
+    try testing.expect(std.mem.find(u8, result.json_response, "\"capability_counts\":") != null);
     // Manifest mode must NOT include disasm or per-section bytes.
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "\"disasm\":[") == null);
+    try testing.expect(std.mem.find(u8, result.json_response, "\"disasm\":[") == null);
 }
 
 test "B34 (v7.12 W4): mode=full enumerates strings as contiguous blocks" {
@@ -2680,14 +2657,14 @@ test "B34 (v7.12 W4): mode=full enumerates strings as contiguous blocks" {
     try testing.expect(!result.is_error);
 
     // First sanity: response must be from mode=full (not auto-fallback to manifest).
-    if (std.mem.indexOf(u8, result.json_response, "\"strategy\":\"full\"") == null) {
+    if (std.mem.find(u8, result.json_response, "\"strategy\":\"full\"") == null) {
         if (!builtin.is_test) std.debug.print("B34: response begins with: {s}\n", .{result.json_response[0..@min(result.json_response.len, 400)]});
         return error.TestUnexpectedResult;
     }
     // Must contain the string_blocks array with at least one block_address.
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "\"string_blocks\":[") != null);
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "\"block_address\":") != null);
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "\"block_size\":") != null);
+    try testing.expect(std.mem.find(u8, result.json_response, "\"string_blocks\":[") != null);
+    try testing.expect(std.mem.find(u8, result.json_response, "\"block_address\":") != null);
+    try testing.expect(std.mem.find(u8, result.json_response, "\"block_size\":") != null);
 }
 
 test "B35 (v7.12 W4): mode=full reports omitted_zero_bytes for >90% padding" {
@@ -2709,7 +2686,7 @@ test "B35 (v7.12 W4): mode=full reports omitted_zero_bytes for >90% padding" {
 
     // The segments[] array must be present and well-formed regardless of
     // whether any single section trips the 90% threshold.
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "\"segments\":[") != null);
+    try testing.expect(std.mem.find(u8, result.json_response, "\"segments\":[") != null);
 }
 
 test "B36 (v7.12 W6): get_strings group_contiguous=true produces block_address/block_size" {
@@ -2726,13 +2703,13 @@ test "B36 (v7.12 W6): get_strings group_contiguous=true produces block_address/b
     try testing.expect(!result.is_error);
 
     // Response must contain the block-shaped envelope.
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "\"grouping\":\"contiguous\"") != null);
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "\"blocks\":[") != null);
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "\"block_address\":") != null);
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "\"block_size\":") != null);
+    try testing.expect(std.mem.find(u8, result.json_response, "\"grouping\":\"contiguous\"") != null);
+    try testing.expect(std.mem.find(u8, result.json_response, "\"blocks\":[") != null);
+    try testing.expect(std.mem.find(u8, result.json_response, "\"block_address\":") != null);
+    try testing.expect(std.mem.find(u8, result.json_response, "\"block_size\":") != null);
     // At least one block must contain multiple strings on /bin/ls (it has
     // dozens of error-message cstrings packed back-to-back).
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "\"text\":") != null);
+    try testing.expect(std.mem.find(u8, result.json_response, "\"text\":") != null);
 }
 
 test "B38 (v7.12 W8b): UDF disasm has no LDR memory operands" {
@@ -2779,10 +2756,10 @@ test "B41 (v7.12 W10): get_dependency_graph reports system_imports[] non-empty" 
     try testing.expect(!result.is_error);
 
     // system_imports[] must be present and non-empty (libSystem at minimum).
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "\"system_imports\":[") != null);
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "\"library\":") != null);
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "\"import_count\":") != null);
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "\"system_library_count\":") != null);
+    try testing.expect(std.mem.find(u8, result.json_response, "\"system_imports\":[") != null);
+    try testing.expect(std.mem.find(u8, result.json_response, "\"library\":") != null);
+    try testing.expect(std.mem.find(u8, result.json_response, "\"import_count\":") != null);
+    try testing.expect(std.mem.find(u8, result.json_response, "\"system_library_count\":") != null);
 }
 
 // ============================================================================
@@ -2806,41 +2783,41 @@ test "B42 (v7.12.1 W1): get_binary_context frontier envelope includes top_string
     try testing.expect(!result.is_error);
 
     // Strategy stamped.
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "\"strategy\":\"frontier (delegated)\"") != null);
+    try testing.expect(std.mem.find(u8, result.json_response, "\"strategy\":\"frontier (delegated)\"") != null);
 
     // Doc-level summary block.
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "\"doc_summary\":") != null);
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "\"format\":\"macho\"") != null);
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "\"procedure_count\":") != null);
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "\"string_count\":") != null);
+    try testing.expect(std.mem.find(u8, result.json_response, "\"doc_summary\":") != null);
+    try testing.expect(std.mem.find(u8, result.json_response, "\"format\":\"macho\"") != null);
+    try testing.expect(std.mem.find(u8, result.json_response, "\"procedure_count\":") != null);
+    try testing.expect(std.mem.find(u8, result.json_response, "\"string_count\":") != null);
 
     // top_strings[] must be present and contain at least one ls-specific
     // string. /bin/ls top-by-xref includes LSCOLORS, CLICOLOR, COLUMNS, the
     // getopt option string, and "%s/%s" — assert at least one signature.
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "\"top_strings\":[") != null);
+    try testing.expect(std.mem.find(u8, result.json_response, "\"top_strings\":[") != null);
     const has_ls_string =
-        std.mem.indexOf(u8, result.json_response, "LSCOLORS") != null or
-        std.mem.indexOf(u8, result.json_response, "CLICOLOR") != null or
-        std.mem.indexOf(u8, result.json_response, "COLUMNS") != null or
-        std.mem.indexOf(u8, result.json_response, "%s/%s") != null;
+        std.mem.find(u8, result.json_response, "LSCOLORS") != null or
+        std.mem.find(u8, result.json_response, "CLICOLOR") != null or
+        std.mem.find(u8, result.json_response, "COLUMNS") != null or
+        std.mem.find(u8, result.json_response, "%s/%s") != null;
     try testing.expect(has_ls_string);
 
     // top_imports[] must contain a libc import the LLM would recognize:
     // _putchar, _puts, _printf, _strcmp, _getopt_long are all top-of-list
     // for /bin/ls. Verify both the array AND a real signature.
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "\"top_imports\":[") != null);
+    try testing.expect(std.mem.find(u8, result.json_response, "\"top_imports\":[") != null);
     const has_ls_import =
-        std.mem.indexOf(u8, result.json_response, "\"name\":\"_getopt_long\"") != null or
-        std.mem.indexOf(u8, result.json_response, "\"name\":\"_puts\"") != null or
-        std.mem.indexOf(u8, result.json_response, "\"name\":\"_strcmp\"") != null;
+        std.mem.find(u8, result.json_response, "\"name\":\"_getopt_long\"") != null or
+        std.mem.find(u8, result.json_response, "\"name\":\"_puts\"") != null or
+        std.mem.find(u8, result.json_response, "\"name\":\"_strcmp\"") != null;
     try testing.expect(has_ls_import);
 
     // segments[] must include the canonical __TEXT segment.
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "\"segments\":[") != null);
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "__TEXT") != null);
+    try testing.expect(std.mem.find(u8, result.json_response, "\"segments\":[") != null);
+    try testing.expect(std.mem.find(u8, result.json_response, "__TEXT") != null);
 
     // The original inner frontier JSON is still present under "frontier":.
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "\"frontier\":") != null);
+    try testing.expect(std.mem.find(u8, result.json_response, "\"frontier\":") != null);
 }
 
 test "B43 (v7.12.1 W2): frontier emits sub_<addr> name fallback when no symbol resolves" {
@@ -2901,10 +2878,10 @@ test "B43 (v7.12.1 W2): frontier emits sub_<addr> name fallback when no symbol r
             .string => |s| s,
             else => continue,
         };
-        if (std.mem.indexOf(u8, addr_str, "1000") != null) {
+        if (std.mem.find(u8, addr_str, "1000") != null) {
             // Either sub_1000 (ideal) or any non-empty name is acceptable.
             try testing.expect(name_val.string.len > 0);
-            if (std.mem.indexOf(u8, name_val.string, "sub_") != null) saw_sub_fallback = true;
+            if (std.mem.find(u8, name_val.string, "sub_") != null) saw_sub_fallback = true;
         }
     }
     try testing.expect(saw_sub_fallback);
@@ -2971,10 +2948,10 @@ test "B45 (v7.12.1 W4): coverage_gaps for a real dylib emits exactly one dylib e
     try testing.expect(!result.is_error);
 
     // dylib gap is present, boundary gap is absent.
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "\"kind\":\"dylib\"") != null);
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "\"kind\":\"boundary\"") == null);
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "\"kind\":\"parser\"") == null);
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "\"kind\":\"state_holder\"") == null);
+    try testing.expect(std.mem.find(u8, result.json_response, "\"kind\":\"dylib\"") != null);
+    try testing.expect(std.mem.find(u8, result.json_response, "\"kind\":\"boundary\"") == null);
+    try testing.expect(std.mem.find(u8, result.json_response, "\"kind\":\"parser\"") == null);
+    try testing.expect(std.mem.find(u8, result.json_response, "\"kind\":\"state_holder\"") == null);
 }
 
 test "B46 (v7.12.1 W5): goal_keyword stop-words do not match function name fragments" {
@@ -3029,13 +3006,13 @@ test "B46 (v7.12.1 W5): goal_keyword stop-words do not match function name fragm
             const txt = w.object.get("text").?.string;
             if (std.mem.eql(u8, src, "goal_keyword")) {
                 // None of the four stop-words may appear as the matched token.
-                try testing.expect(std.mem.indexOf(u8, txt, "\"and\"") == null);
-                try testing.expect(std.mem.indexOf(u8, txt, "\"the\"") == null);
-                try testing.expect(std.mem.indexOf(u8, txt, "\"with\"") == null);
-                try testing.expect(std.mem.indexOf(u8, txt, "\"for\"") == null);
+                try testing.expect(std.mem.find(u8, txt, "\"and\"") == null);
+                try testing.expect(std.mem.find(u8, txt, "\"the\"") == null);
+                try testing.expect(std.mem.find(u8, txt, "\"with\"") == null);
+                try testing.expect(std.mem.find(u8, txt, "\"for\"") == null);
                 // Also defensive: the bare token without quotes.
-                try testing.expect(std.mem.indexOf(u8, txt, " and ") == null);
-                try testing.expect(std.mem.indexOf(u8, txt, " the ") == null);
+                try testing.expect(std.mem.find(u8, txt, " and ") == null);
+                try testing.expect(std.mem.find(u8, txt, " the ") == null);
             }
         }
     }
@@ -3086,8 +3063,8 @@ test "B47 (v7.13.0 B1): search type=string_refs on optional PE32 fixture finds a
     try search_p.object.put(std.heap.page_allocator, "pattern", std.json.Value{ .string = "fixture" });
     const result = try tools.dispatch(ctx, "search", search_p);
     // Soft assert: at least one match. The total_count field lives in the result.
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "\"total_count\":0") == null or
-        std.mem.indexOf(u8, result.json_response, "\"total_count\":") == null);
+    try testing.expect(std.mem.find(u8, result.json_response, "\"total_count\":0") == null or
+        std.mem.find(u8, result.json_response, "\"total_count\":") == null);
 }
 
 test "B48 (v7.13.0 B2): optional PE32 fixture procedure detection returns >= 100 procs" {
@@ -3192,8 +3169,8 @@ test "B50 (v7.13.0 B4): get_demangled_name accepts _ZL prefix as cpp" {
     const result = try tools.dispatch(ctx, "get_demangled_name", p);
     try testing.expect(!result.is_error);
     // Must report language=cpp and include the function name in the demangled form.
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "\"language\":\"cpp\"") != null);
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "getkFigSTSLabel_Global") != null);
+    try testing.expect(std.mem.find(u8, result.json_response, "\"language\":\"cpp\"") != null);
+    try testing.expect(std.mem.find(u8, result.json_response, "getkFigSTSLabel_Global") != null);
 }
 
 test "B51 (v7.13.0 B5): synthesized __j2objcresource Mach-O surfaces as runtime=j2objc" {
@@ -3231,7 +3208,7 @@ test "B51 (v7.13.0 B5): synthesized __j2objcresource Mach-O surfaces as runtime=
     try p.object.put(std.heap.page_allocator, "doc_id", std.json.Value{ .integer = 1 });
     const result = try tools.dispatch(ctx, "get_embedded_resources", p);
     try testing.expect(!result.is_error);
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "\"j2objc\"") != null);
+    try testing.expect(std.mem.find(u8, result.json_response, "\"j2objc\"") != null);
 }
 
 test "B52 (v7.13.0 B7): get_binary_context auto on dense dylib routes to manifest" {
@@ -3255,7 +3232,7 @@ test "B52 (v7.13.0 B7): get_binary_context auto on dense dylib routes to manifes
     const ctx_p = std.json.Value{ .object = std.json.ObjectMap.empty };
     const result = try tools.dispatch(ctx, "get_binary_context", ctx_p);
     try testing.expect(!result.is_error);
-    try testing.expect(std.mem.indexOf(u8, result.json_response, "\"strategy\":\"manifest\"") != null);
+    try testing.expect(std.mem.find(u8, result.json_response, "\"strategy\":\"manifest\"") != null);
 }
 
 test "B53 (v7.13.0 B8): load_binary path=dyld_shared_cache:Foundation returns valid macho doc" {
@@ -3294,14 +3271,14 @@ test "B53 (v7.13.0 B8): load_binary path=dyld_shared_cache:Foundation returns va
     // pass — what we're guarding against is a panic / OOM / parser crash.
     if (load_res.is_error) {
         // Spot-check the error explains itself.
-        try testing.expect(std.mem.indexOf(u8, load_res.json_response, "subcache") != null or
-            std.mem.indexOf(u8, load_res.json_response, "image not found") != null or
-            std.mem.indexOf(u8, load_res.json_response, "format drift") != null or
-            std.mem.indexOf(u8, load_res.json_response, "dyld_shared_cache") != null);
+        try testing.expect(std.mem.find(u8, load_res.json_response, "subcache") != null or
+            std.mem.find(u8, load_res.json_response, "image not found") != null or
+            std.mem.find(u8, load_res.json_response, "format drift") != null or
+            std.mem.find(u8, load_res.json_response, "dyld_shared_cache") != null);
         if (!builtin.is_test) std.log.warn("[B53 partial] load reported a clean error: {s}", .{load_res.json_response[0..@min(200, load_res.json_response.len)]});
         return;
     }
-    try testing.expect(std.mem.indexOf(u8, load_res.json_response, "\"format\":\"macho\"") != null);
+    try testing.expect(std.mem.find(u8, load_res.json_response, "\"format\":\"macho\"") != null);
 }
 
 test "B55 (v7.14.0 B1): load_binary path=dyld_shared_cache:Foundation extracts a packed image" {
@@ -3341,8 +3318,8 @@ test "B55 (v7.14.0 B1): load_binary path=dyld_shared_cache:Foundation extracts a
     // a "Truncated" / "200 MiB" bail (v7.13 behavior).
     if (load_res.is_error) {
         const r = load_res.json_response;
-        if (std.mem.indexOf(u8, r, "image not found") != null or
-            std.mem.indexOf(u8, r, "subcache") != null)
+        if (std.mem.find(u8, r, "image not found") != null or
+            std.mem.find(u8, r, "subcache") != null)
         {
             if (!builtin.is_test) std.log.warn("[B55 SKIP] Foundation not in main cache on this OS: {s}", .{r[0..@min(200, r.len)]});
             return;
@@ -3355,12 +3332,12 @@ test "B55 (v7.14.0 B1): load_binary path=dyld_shared_cache:Foundation extracts a
 
     // Successful load: assert format and architecture and a non-trivial proc
     // count for a non-trivial image.
-    try testing.expect(std.mem.indexOf(u8, load_res.json_response, "\"format\":\"macho\"") != null);
-    try testing.expect(std.mem.indexOf(u8, load_res.json_response, "\"arch\":\"arm64\"") != null);
+    try testing.expect(std.mem.find(u8, load_res.json_response, "\"format\":\"macho\"") != null);
+    try testing.expect(std.mem.find(u8, load_res.json_response, "\"arch\":\"arm64\"") != null);
     // Look for "procedure_count":NNN — accept any reasonable number; field
     // test reported >5000 but we tolerate lower in case of partial chunks.
     const pc_marker = "\"procedure_count\":";
-    if (std.mem.indexOf(u8, load_res.json_response, pc_marker)) |pos| {
+    if (std.mem.find(u8, load_res.json_response, pc_marker)) |pos| {
         const after = load_res.json_response[pos + pc_marker.len ..];
         var k: usize = 0;
         while (k < after.len and after[k] >= '0' and after[k] <= '9') k += 1;
@@ -3415,13 +3392,13 @@ test "B56 (v7.14.0 B2): load archive-backed app surfaces runtime_next_target con
     // detected runtime + asar in next_target as the win condition. Worst
     // case (no runtime detected at all) treat as skip — archive detection
     // depends on signals that may not be in every executable variant.
-    const has_rt = std.mem.indexOf(u8, load_res.json_response, "\"runtime\":") != null;
+    const has_rt = std.mem.find(u8, load_res.json_response, "\"runtime\":") != null;
     if (!has_rt) {
         if (!builtin.is_test) std.log.warn("[B56 SKIP] fixture loaded but no runtime adapter fired: {s}", .{load_res.json_response[0..@min(200, load_res.json_response.len)]});
         return;
     }
     // If asar fires alone, runtime_next_target will mention app.asar.
-    const has_asar_target = std.mem.indexOf(u8, load_res.json_response, "app.asar") != null;
+    const has_asar_target = std.mem.find(u8, load_res.json_response, "app.asar") != null;
     if (!has_asar_target) {
         // Not a hard fail — multiple adapters could fire, suppressing the
         // single-adapter top-level field. Acceptable: just verify the
@@ -3514,11 +3491,11 @@ test "B57 (v7.14.0 B3): suggest_names on /bin/ls returns name candidates with co
         const sn_res = tools.dispatch(ctx, "suggest_names", sn_p) catch continue;
         if (sn_res.is_error) continue;
         const sr = sn_res.json_response;
-        if (std.mem.indexOf(u8, sr, "\"confidence\":") != null) {
+        if (std.mem.find(u8, sr, "\"confidence\":") != null) {
             found_confidence = true;
         }
-        if (std.mem.indexOf(u8, sr, "fts") != null and
-            std.mem.indexOf(u8, sr, "\"confidence\":") != null)
+        if (std.mem.find(u8, sr, "fts") != null and
+            std.mem.find(u8, sr, "\"confidence\":") != null)
         {
             found_fts = true;
             break;
@@ -3585,12 +3562,12 @@ test "B58 (v7.14.0 B4): compare two BSD utilities populates similar[] with non-z
     const cr = try tools.dispatch(ctx, "compare", cmp_p);
     try testing.expect(!cr.is_error);
     // Hard requirement: similar[] field must exist (schema commitment).
-    try testing.expect(std.mem.indexOf(u8, cr.json_response, "\"similar\":") != null);
-    try testing.expect(std.mem.indexOf(u8, cr.json_response, "\"similar_count\":") != null);
+    try testing.expect(std.mem.find(u8, cr.json_response, "\"similar\":") != null);
+    try testing.expect(std.mem.find(u8, cr.json_response, "\"similar_count\":") != null);
     // Soft: when names survive stripping, expect at least one entry.
     // Stripped binaries may produce empty similar[]; that's not a
     // bug in B4 (it's a "no symbols to compare" state).
-    const has_entry = std.mem.indexOf(u8, cr.json_response, "\"similarity_score\":") != null;
+    const has_entry = std.mem.find(u8, cr.json_response, "\"similarity_score\":") != null;
     if (!has_entry) {
         if (!builtin.is_test) std.log.warn("[B58 partial] cp/mv stripped — similar[] empty; B4 logic intact, no symbols to score", .{});
     }
@@ -3642,16 +3619,16 @@ test "B59 (v7.14.1 A1): get_binary_context envelope is structurally consistent a
             return error.TestUnexpectedResult;
         };
         // Top-level shape: {success:true, results:[{input:"get_binary_context", ...}], summary:{...}}
-        try testing.expect(std.mem.indexOf(u8, r.json_response, "\"success\":true") != null);
-        try testing.expect(std.mem.indexOf(u8, r.json_response, "\"results\":[") != null);
-        try testing.expect(std.mem.indexOf(u8, r.json_response, "\"input\":\"get_binary_context\"") != null);
-        try testing.expect(std.mem.indexOf(u8, r.json_response, "\"summary\":{") != null);
-        try testing.expect(std.mem.indexOf(u8, r.json_response, "\"total\":1") != null);
+        try testing.expect(std.mem.find(u8, r.json_response, "\"success\":true") != null);
+        try testing.expect(std.mem.find(u8, r.json_response, "\"results\":[") != null);
+        try testing.expect(std.mem.find(u8, r.json_response, "\"input\":\"get_binary_context\"") != null);
+        try testing.expect(std.mem.find(u8, r.json_response, "\"summary\":{") != null);
+        try testing.expect(std.mem.find(u8, r.json_response, "\"total\":1") != null);
 
         // The result.strategy must be one of "full", "frontier (delegated)", or "manifest".
-        const has_strategy_full = std.mem.indexOf(u8, r.json_response, "\"strategy\":\"full\"") != null;
-        const has_strategy_frontier = std.mem.indexOf(u8, r.json_response, "\"strategy\":\"frontier (delegated)\"") != null;
-        const has_strategy_manifest = std.mem.indexOf(u8, r.json_response, "\"strategy\":\"manifest\"") != null;
+        const has_strategy_full = std.mem.find(u8, r.json_response, "\"strategy\":\"full\"") != null;
+        const has_strategy_frontier = std.mem.find(u8, r.json_response, "\"strategy\":\"frontier (delegated)\"") != null;
+        const has_strategy_manifest = std.mem.find(u8, r.json_response, "\"strategy\":\"manifest\"") != null;
         try testing.expect(has_strategy_full or has_strategy_frontier or has_strategy_manifest);
     }
 }
@@ -3682,8 +3659,8 @@ test "B60 (v7.14.1 A2): all 4 newly wired prompt branches have non-empty body te
 
     for (branches) |b| {
         // Match the buildPromptMessage branch literal: `prompt_type, "<name>")`.
-        const branch_marker = std.fmt.allocPrint(allocator, "prompt_type, \"{s}\")", .{b.name}) catch return error.OutOfMemory;
-        const branch_idx = std.mem.indexOf(u8, source, branch_marker) orelse {
+        const branch_marker = allocator.print("prompt_type, \"{s}\")", .{b.name}) catch return error.OutOfMemory;
+        const branch_idx = std.mem.find(u8, source, branch_marker) orelse {
             std.log.err("[B60 FAIL] no branch for prompt {s} in buildPromptMessage", .{b.name});
             return error.TestUnexpectedResult;
         };
@@ -3692,7 +3669,7 @@ test "B60 (v7.14.1 A2): all 4 newly wired prompt branches have non-empty body te
         // the branch marker. It must reference the relevant downstream tool.
         const window_end = @min(branch_idx + 1500, source.len);
         const window = source[branch_idx..window_end];
-        if (std.mem.indexOf(u8, window, b.downstream_tool) == null) {
+        if (std.mem.find(u8, window, b.downstream_tool) == null) {
             std.log.err("[B60 FAIL] branch {s} body does not mention {s}", .{ b.name, b.downstream_tool });
             return error.TestUnexpectedResult;
         }
@@ -3702,9 +3679,9 @@ test "B60 (v7.14.1 A2): all 4 newly wired prompt branches have non-empty body te
         // measuring the literal that follows the branch up to the next
         // `.{` (format args terminator).
         const fmt_start_marker = "std.fmt.format(tw,";
-        const fmt_idx = std.mem.indexOf(u8, window, fmt_start_marker) orelse continue;
+        const fmt_idx = std.mem.find(u8, window, fmt_start_marker) orelse continue;
         const tail = window[fmt_idx..];
-        const args_idx = std.mem.indexOf(u8, tail, ", .{") orelse continue;
+        const args_idx = std.mem.find(u8, tail, ", .{") orelse continue;
         const literal_window = tail[0..args_idx];
         try testing.expect(literal_window.len > 50);
     }
@@ -3743,9 +3720,9 @@ test "B61 (v7.14.1 A3): get_remake_frontier coverage_gaps does NOT contain state
     const p = std.json.Value{ .object = std.json.ObjectMap.empty };
     const fr = try tools.dispatch(ctx, "get_remake_frontier", p);
     try testing.expect(!fr.is_error);
-    try testing.expect(std.mem.indexOf(u8, fr.json_response, "\"coverage_gaps\":") != null);
+    try testing.expect(std.mem.find(u8, fr.json_response, "\"coverage_gaps\":") != null);
     // Hard assertion: NO entry with kind:"state_holder".
-    try testing.expect(std.mem.indexOf(u8, fr.json_response, "\"kind\":\"state_holder\"") == null);
+    try testing.expect(std.mem.find(u8, fr.json_response, "\"kind\":\"state_holder\"") == null);
 }
 
 test "B62 (v7.14.1 A4): load_binary array with dyld_shared_cache: URI succeeds for both entries" {
@@ -3798,8 +3775,8 @@ test "B62 (v7.14.1 A4): load_binary array with dyld_shared_cache: URI succeeds f
     // Both entries must succeed. Some images may live in a subcache —
     // accept ImageSpansSubcaches as a graceful skip but still assert the URI
     // entry was at least dispatched (no opaque "load failed" string).
-    const has_subcache_skip = std.mem.indexOf(u8, r.json_response, "subcache") != null or
-        std.mem.indexOf(u8, r.json_response, "image not found") != null;
+    const has_subcache_skip = std.mem.find(u8, r.json_response, "subcache") != null or
+        std.mem.find(u8, r.json_response, "image not found") != null;
     if (has_subcache_skip) {
         if (!builtin.is_test) std.log.warn("[B62 partial] Foundation in subcache or not found — URI dispatched cleanly", .{});
         return;
@@ -3807,24 +3784,24 @@ test "B62 (v7.14.1 A4): load_binary array with dyld_shared_cache: URI succeeds f
 
     // The URI entry must NOT have failed with the opaque "load failed".
     // Find the URI input block and check its success flag.
-    const uri_idx = std.mem.indexOf(u8, r.json_response, "dyld_shared_cache:Foundation") orelse {
+    const uri_idx = std.mem.find(u8, r.json_response, "dyld_shared_cache:Foundation") orelse {
         std.log.err("[B62 FAIL] URI input not echoed in response", .{});
         return error.TestUnexpectedResult;
     };
     // Look for "success":true in the next ~200 bytes.
     const uri_window_end = @min(uri_idx + 400, r.json_response.len);
     const uri_window = r.json_response[uri_idx..uri_window_end];
-    if (std.mem.indexOf(u8, uri_window, "\"success\":true") == null) {
+    if (std.mem.find(u8, uri_window, "\"success\":true") == null) {
         std.log.err("[B62 FAIL] URI batch entry did not succeed: {s}", .{uri_window});
         return error.TestUnexpectedResult;
     }
     // Also assert /bin/ls succeeded.
-    const ls_idx = std.mem.indexOf(u8, r.json_response, "/bin/ls") orelse {
+    const ls_idx = std.mem.find(u8, r.json_response, "/bin/ls") orelse {
         return error.TestUnexpectedResult;
     };
     const ls_window_end = @min(ls_idx + 400, r.json_response.len);
     const ls_window = r.json_response[ls_idx..ls_window_end];
-    try testing.expect(std.mem.indexOf(u8, ls_window, "\"success\":true") != null);
+    try testing.expect(std.mem.find(u8, ls_window, "\"success\":true") != null);
 }
 
 test "B63 (v7.14.1 A5): get_binary_context mode=manifest with low max_chars returns truncated content not error" {
@@ -3877,19 +3854,19 @@ test "B63 (v7.14.1 A5): get_binary_context mode=manifest with low max_chars retu
     try testing.expect(!r.is_error);
 
     // Hard assertion #1: must NOT be the framework "Response too large" error wrapper.
-    try testing.expect(std.mem.indexOf(u8, r.json_response, "Response too large") == null);
+    try testing.expect(std.mem.find(u8, r.json_response, "Response too large") == null);
 
     // Hard assertion #2: must be a successResponse envelope with strategy=manifest.
-    try testing.expect(std.mem.indexOf(u8, r.json_response, "\"success\":true") != null);
-    try testing.expect(std.mem.indexOf(u8, r.json_response, "\"strategy\":\"manifest\"") != null);
+    try testing.expect(std.mem.find(u8, r.json_response, "\"success\":true") != null);
+    try testing.expect(std.mem.find(u8, r.json_response, "\"strategy\":\"manifest\"") != null);
 
     // Hard assertion #3: when truncation actually happened (manifest content
     // exceeded max_chars), the response must carry truncated:true. Tiny
     // binaries like /bin/ls may fit under 3000 bytes — accept either truncated:true
     // OR a small enough response.
     if (r.json_response.len > 3500) {
-        try testing.expect(std.mem.indexOf(u8, r.json_response, "\"truncated\":true") != null);
-        try testing.expect(std.mem.indexOf(u8, r.json_response, "truncation_note") != null);
+        try testing.expect(std.mem.find(u8, r.json_response, "\"truncated\":true") != null);
+        try testing.expect(std.mem.find(u8, r.json_response, "truncation_note") != null);
     }
 }
 
@@ -4029,7 +4006,7 @@ test "B66 (v7.15.0 B2): per-session notification queue isolates events between s
         if (drainA.len > 0) allocator.free(drainA);
     }
     try testing.expectEqual(@as(usize, 1), drainA.len);
-    try testing.expect(std.mem.indexOf(u8, drainA[0], "hello A") != null);
+    try testing.expect(std.mem.find(u8, drainA[0], "hello A") != null);
 
     // Broadcast: should fan out to both sessions.
     // First seed both sessions in the map (queueLogNotification only enqueues
@@ -4044,7 +4021,7 @@ test "B66 (v7.15.0 B2): per-session notification queue isolates events between s
         if (drainStdio.len > 0) allocator.free(drainStdio);
     }
     try testing.expect(drainStdio.len >= 1);
-    try testing.expect(std.mem.indexOf(u8, drainStdio[0], "tools/list_changed") != null);
+    try testing.expect(std.mem.find(u8, drainStdio[0], "tools/list_changed") != null);
 }
 
 test "B67 (v7.15.0 B3): emitFrontierEnvelopePrefix takes a shared lock" {
@@ -4060,15 +4037,15 @@ test "B67 (v7.15.0 B3): emitFrontierEnvelopePrefix takes a shared lock" {
 
     // Find the frontier branch in handleGetBinaryContext, then verify the
     // shared lock wraps emitFrontierEnvelopePrefix.
-    const branch = std.mem.indexOf(u8, source, "v7.15.0 B3: prefix emission reads") orelse {
+    const branch = std.mem.find(u8, source, "v7.15.0 B3: prefix emission reads") orelse {
         std.log.err("[B67 FAIL] B3 lock comment not found in handleGetBinaryContext", .{});
         return error.TestUnexpectedResult;
     };
     const window_end = @min(branch + 1200, source.len);
     const window = source[branch..window_end];
-    try testing.expect(std.mem.indexOf(u8, window, "rw_lock.lockSharedUncancelable") != null);
-    try testing.expect(std.mem.indexOf(u8, window, "rw_lock.unlockShared") != null);
-    try testing.expect(std.mem.indexOf(u8, window, "emitFrontierEnvelopePrefix") != null);
+    try testing.expect(std.mem.find(u8, window, "rw_lock.lockSharedUncancelable") != null);
+    try testing.expect(std.mem.find(u8, window, "rw_lock.unlockShared") != null);
+    try testing.expect(std.mem.find(u8, window, "emitFrontierEnvelopePrefix") != null);
 }
 
 test "B68 (v7.15.0 B4): close_document holds store.mutex during rebased-children scan" {
@@ -4082,11 +4059,11 @@ test "B68 (v7.15.0 B4): close_document holds store.mutex during rebased-children
     defer file.close();
     const source = try file.readToEndAlloc(allocator, 8 * 1024 * 1024);
 
-    const fn_idx = std.mem.indexOf(u8, source, "fn handleCloseDocument") orelse return error.TestUnexpectedResult;
+    const fn_idx = std.mem.find(u8, source, "fn handleCloseDocument") orelse return error.TestUnexpectedResult;
     const window_end = @min(fn_idx + 1500, source.len);
     const window = source[fn_idx..window_end];
-    try testing.expect(std.mem.indexOf(u8, window, "store.mutex.lockUncancelable") != null);
-    try testing.expect(std.mem.indexOf(u8, window, "rebase_parent_id") != null);
+    try testing.expect(std.mem.find(u8, window, "store.mutex.lockUncancelable") != null);
+    try testing.expect(std.mem.find(u8, window, "rebase_parent_id") != null);
 }
 
 test "B69 (v7.15.0 B6): 50 concurrent load_binary calls don't deadlock" {
@@ -4216,8 +4193,8 @@ test "B71 (v7.15.0 B6): every advertised prompt produces text mentioning at leas
         "get_imports",        "load_binary",         "analyze_functions",
     };
     for (prompts) |pname| {
-        const branch_marker = std.fmt.allocPrint(allocator, "prompt_type, \"{s}\")", .{pname}) catch return error.OutOfMemory;
-        const branch_idx = std.mem.indexOf(u8, source, branch_marker) orelse {
+        const branch_marker = allocator.print("prompt_type, \"{s}\")", .{pname}) catch return error.OutOfMemory;
+        const branch_idx = std.mem.find(u8, source, branch_marker) orelse {
             std.log.err("[B71 FAIL] no branch for prompt {s}", .{pname});
             return error.TestUnexpectedResult;
         };
@@ -4225,7 +4202,7 @@ test "B71 (v7.15.0 B6): every advertised prompt produces text mentioning at leas
         const window = source[branch_idx..window_end];
         var found = false;
         for (tool_names) |tn| {
-            if (std.mem.indexOf(u8, window, tn) != null) {
+            if (std.mem.find(u8, window, tn) != null) {
                 found = true;
                 break;
             }
@@ -4255,23 +4232,23 @@ test "B72 (v7.15.0 B6): prompts/list count matches buildPromptMessage branch cou
     // objects use `,"description":"..."` too — but they live INSIDE an
     // `"arguments":[` array. The cleanest discriminator: top-level entries
     // include `"arguments":` in their object body. Count those.
-    const list_fn_idx = std.mem.indexOf(u8, source, "fn handlePromptsList") orelse return error.TestUnexpectedResult;
+    const list_fn_idx = std.mem.find(u8, source, "fn handlePromptsList") orelse return error.TestUnexpectedResult;
     const list_fn_end_marker = "fn handlePromptsGet";
-    const list_fn_end_off = std.mem.indexOf(u8, source[list_fn_idx..], list_fn_end_marker) orelse return error.TestUnexpectedResult;
+    const list_fn_end_off = std.mem.find(u8, source[list_fn_idx..], list_fn_end_marker) orelse return error.TestUnexpectedResult;
     const list_window = source[list_fn_idx .. list_fn_idx + list_fn_end_off];
     var list_count: usize = 0;
     var list_search_idx: usize = 0;
-    while (std.mem.indexOf(u8, list_window[list_search_idx..], "\"arguments\":[")) |idx| {
+    while (std.mem.find(u8, list_window[list_search_idx..], "\"arguments\":[")) |idx| {
         list_count += 1;
         list_search_idx += idx + 1;
     }
 
     // Count buildPromptMessage branches by counting `prompt_type, "<...>")`.
-    const build_fn_idx = std.mem.indexOf(u8, source, "fn buildPromptMessage") orelse return error.TestUnexpectedResult;
+    const build_fn_idx = std.mem.find(u8, source, "fn buildPromptMessage") orelse return error.TestUnexpectedResult;
     const build_window = source[build_fn_idx..];
     var branch_count: usize = 0;
     var branch_search_idx: usize = 0;
-    while (std.mem.indexOf(u8, build_window[branch_search_idx..], "prompt_type, \"")) |idx| {
+    while (std.mem.find(u8, build_window[branch_search_idx..], "prompt_type, \"")) |idx| {
         branch_count += 1;
         branch_search_idx += idx + 1;
     }
@@ -4421,11 +4398,11 @@ test "B75 (v7.15.1 A3): matchesImageName distinguishes overlapping framework nam
     const source = try file.readToEndAlloc(allocator, 4 * 1024 * 1024);
 
     // Find matchesImageName function.
-    const fn_idx = std.mem.indexOf(u8, source, "fn matchesImageName(") orelse {
+    const fn_idx = std.mem.find(u8, source, "fn matchesImageName(") orelse {
         std.log.err("[B75 FAIL] matchesImageName function not found in src/loaders/dyld_cache.zig", .{});
         return error.TestUnexpectedResult;
     };
-    const fn_end_idx = std.mem.indexOfPos(u8, source, fn_idx, "\n}\n") orelse source.len;
+    const fn_end_idx = std.mem.findPos(u8, source, fn_idx, "\n}\n") orelse source.len;
     const body = source[fn_idx..fn_end_idx];
 
     // The fix replaces the fw token with one that requires a leading '/'.
@@ -4433,12 +4410,12 @@ test "B75 (v7.15.1 A3): matchesImageName distinguishes overlapping framework nam
     // a longer framework name that contains the requested name.
     // Post-fix uses: bufPrint("/{s}.framework", .{requested}) and requires
     // the requested framework to appear as an exact path component.
-    if (std.mem.indexOf(u8, body, "\"/{s}.framework\"") == null) {
+    if (std.mem.find(u8, body, "\"/{s}.framework\"") == null) {
         std.log.err("[B75 FAIL] matchesImageName fw token does not require leading '/' — A3 fix not in place", .{});
         return error.TestUnexpectedResult;
     }
     // And the v7.15.1 A3 comment marker is present so future readers see why.
-    if (std.mem.indexOf(u8, body, "v7.15.1 A3") == null) {
+    if (std.mem.find(u8, body, "v7.15.1 A3") == null) {
         std.log.err("[B75 FAIL] v7.15.1 A3 marker comment missing from matchesImageName", .{});
         return error.TestUnexpectedResult;
     }

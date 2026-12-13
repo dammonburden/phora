@@ -112,10 +112,10 @@ test "addressing JSON is separate and marks base update as arithmetic" {
     var output = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer output.deinit();
     try writeJsonMember(&output.writer, 0xf8428e61);
-    try std.testing.expect(std.mem.indexOf(u8, output.written(), "\"scope\":\"addressing_only\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output.written(), "\"base_update\":{\"operation\":\"add\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output.written(), "\"dereference\":false") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output.written(), "\"status\":\"modeled\"") == null);
+    try std.testing.expect(std.mem.find(u8, output.written(), "\"scope\":\"addressing_only\"") != null);
+    try std.testing.expect(std.mem.find(u8, output.written(), "\"base_update\":{\"operation\":\"add\"") != null);
+    try std.testing.expect(std.mem.find(u8, output.written(), "\"dereference\":false") != null);
+    try std.testing.expect(std.mem.find(u8, output.written(), "\"status\":\"modeled\"") == null);
     const len = output.written().len;
     try writeJsonMember(&output.writer, 0xf8400c21);
     try std.testing.expectEqual(len, output.written().len);

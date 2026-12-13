@@ -4,7 +4,6 @@
 // Both CLI (main.zig) and MCP (tools.zig) call this — ensuring identical results.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const runtime = @import("../runtime.zig");
 const types = @import("../types.zig");
 const xref_mod = @import("xref.zig");
@@ -23,19 +22,6 @@ const structure_mod = @import("structure.zig");
 const jumptable_mod = @import("jumptable.zig");
 const types_recovery_mod = @import("types.zig");
 const parallel_mod = @import("parallel.zig");
-
-/// v7.4.2 F4 — Progress logging for slow loads.
-/// Emits stderr lines at phase boundaries so the user/LLM can see the load is
-/// progressing instead of staring at a silent 226-second wait. Per user
-/// feedback `feedback_load_timeout`: "Slow loads are OK; empty/timeout
-/// responses are not." Lines look like:
-///   [phora load] phase=disasm elapsed=12340ms
-/// Always enabled — costs nothing and helps debug stuck loads.
-inline fn logPhase(io: std.Io, name: []const u8, start_ms: i64) void {
-    if (builtin.is_test) return;
-    const elapsed = runtime.awakeMillis(io) - start_ms;
-    std.debug.print("[phora load] phase={s} elapsed={d}ms\n", .{ name, elapsed });
-}
 
 /// Result of the unified analysis pipeline.
 pub const AnalysisResult = struct {
@@ -104,7 +90,7 @@ fn analyzeWithOptions(
     keep_instructions: bool,
 ) !AnalysisResult {
     const phase_start = runtime.awakeMillis(io);
-    logPhase(io, "analyze_start", phase_start);
+    runtime.logLoadPhase(io, "analyze_start", phase_start);
 
     var xrefs = xref_mod.XrefTracker.init(allocator, io);
     errdefer xrefs.deinit();
@@ -112,242 +98,27 @@ fn analyzeWithOptions(
     var instructions: ?std.array_list.Managed(types.Instruction) = null;
     errdefer if (instructions) |*insns| insns.deinit();
 
-    // Step 1: Disassemble code sections (ARM64), populating xrefs
-    if (doc.arch == .arm64) {
-        if (keep_instructions) {
-            // Full mode (MCP): decode all instructions, track all xref types
-            instructions = try disassembler.disassembleDocument(
-                allocator,
-                doc,
-                arm64_decoder.decodeInstruction,
-                &xrefs,
-            );
+    // Sweep once, then share both ordered views across detection and load.
+    switch (doc.arch) {
+        .arm64 => if (keep_instructions) {
+            instructions = try disassembler.disassembleDocument(allocator, doc, arm64_decoder.decodeInstruction, &xrefs);
         } else {
-            // Lean mode (CLI): only extract call xrefs, don't store instructions.
-            // Massively reduces memory for large binaries (90MB: 4GB→<1GB).
-            _ = try disassembler.disassembleDocumentLean(
-                allocator,
-                doc,
-                arm64_decoder.decodeInstruction,
-                &xrefs,
-            );
-        }
-
-        // Find __text/.text section boundaries
-        var text_start: u64 = 0;
-        var text_end: u64 = 0;
-        for (doc.segments) |seg| {
-            if (!seg.permissions.execute) continue;
-            for (seg.sections) |sec| {
-                if (std.mem.eql(u8, sec.name, "__text") or
-                    std.mem.eql(u8, sec.name, ".text"))
-                {
-                    text_start = sec.start;
-                    text_end = sec.start + sec.length;
-                }
-            }
-        }
-
-        // Add call targets from xrefs as procedures on the document,
-        // but ONLY if the target is within __text (not stubs/helpers).
-        // Use a HashSet for O(1) dedup instead of linear scan.
-        var proc_set = std.AutoHashMap(u64, void).init(allocator);
-        defer proc_set.deinit();
-        for (doc.procedures.items) |p| {
-            proc_set.put(p.entry, {}) catch {};
-        }
-
-        const call_targets = try xrefs.getCallTargets(allocator);
-        defer allocator.free(call_targets);
-
-        for (call_targets) |target| {
-            if (doc.codeRangeEnd(target) == null or !doc.permitsProcedureStart(target)) continue;
-            if (target < text_start or target >= text_end) continue;
-            if (!proc_set.contains(target)) {
-                proc_set.put(target, {}) catch {};
-                doc.procedures.append(.{
-                    .entry = target,
-                    .size = 0,
-                    .name = null,
-                }) catch {};
-            }
-        }
-
-        // B-target jumps are NOT added as procedures — they are mostly
-        // internal jumps within functions (loops, conditionals), not tail calls.
-        // Including them causes massive overdetection (e.g. wc: 98 vs 6 real).
-    } else if (doc.arch == .arm32) {
-        // ARM32/Thumb lean disassembly — variable-size Thumb instructions
-        _ = try disassembler.disassembleDocumentLean32(
-            allocator,
-            doc,
-            &xrefs,
-        );
-
-        // Find .text section boundaries (ELF uses .text, not __text)
-        var text_start: u64 = 0;
-        var text_end: u64 = 0;
-        for (doc.segments) |seg| {
-            if (!seg.permissions.execute) continue;
-            for (seg.sections) |sec| {
-                if (std.mem.eql(u8, sec.name, ".text") or
-                    std.mem.eql(u8, sec.name, "__text"))
-                {
-                    text_start = sec.start;
-                    text_end = sec.start + sec.length;
-                }
-            }
-        }
-
-        // Add call targets as procedures (same logic as arm64 path)
-        var proc_set = std.AutoHashMap(u64, void).init(allocator);
-        defer proc_set.deinit();
-        for (doc.procedures.items) |p| {
-            proc_set.put(p.entry, {}) catch {};
-        }
-
-        const call_targets = try xrefs.getCallTargets(allocator);
-        defer allocator.free(call_targets);
-
-        for (call_targets) |target| {
-            if (doc.codeRangeEnd(target) == null or !doc.permitsProcedureStart(target)) continue;
-            if (target < text_start or target >= text_end) continue;
-            if (!proc_set.contains(target)) {
-                proc_set.put(target, {}) catch {};
-                doc.procedures.append(.{
-                    .entry = target,
-                    .size = 0,
-                    .name = null,
-                }) catch {};
-            }
-        }
-    } else if (doc.arch == .mips32) {
-        // MIPS32 lean disassembly — LUI+ADDIU/ORI data refs + call/jump xrefs
-        try disassembler.disassembleDocumentLeanMips32(allocator, doc, &xrefs, data);
-
-        // Find .text section boundaries
-        var text_start: u64 = 0;
-        var text_end: u64 = 0;
-        for (doc.segments) |seg| {
-            if (!seg.permissions.execute) continue;
-            for (seg.sections) |sec| {
-                if (std.mem.eql(u8, sec.name, ".text") or
-                    std.mem.eql(u8, sec.name, "__text"))
-                {
-                    text_start = sec.start;
-                    text_end = sec.start + sec.length;
-                }
-            }
-        }
-
-        // Add call targets as procedures (same logic as arm64/arm32 path)
-        var proc_set = std.AutoHashMap(u64, void).init(allocator);
-        defer proc_set.deinit();
-        for (doc.procedures.items) |p| {
-            proc_set.put(p.entry, {}) catch {};
-        }
-
-        const call_targets = try xrefs.getCallTargets(allocator);
-        defer allocator.free(call_targets);
-
-        for (call_targets) |target| {
-            if (doc.codeRangeEnd(target) == null or !doc.permitsProcedureStart(target)) continue;
-            if (target < text_start or target >= text_end) continue;
-            if (!proc_set.contains(target)) {
-                proc_set.put(target, {}) catch {};
-                doc.procedures.append(.{
-                    .entry = target,
-                    .size = 0,
-                    .name = null,
-                }) catch {};
-            }
-        }
-    } else if (doc.arch == .x86_64) {
-        // x86_64 lean disassembly — variable-length instructions
-        _ = try disassembler.disassembleDocumentLeanX86_64(
-            allocator,
-            doc,
-            &xrefs,
-        );
-
-        // Find __text/.text section boundaries
-        var text_start: u64 = 0;
-        var text_end: u64 = 0;
-        for (doc.segments) |seg| {
-            if (!seg.permissions.execute) continue;
-            for (seg.sections) |sec| {
-                if (std.mem.eql(u8, sec.name, "__text") or
-                    std.mem.eql(u8, sec.name, ".text"))
-                {
-                    text_start = sec.start;
-                    text_end = sec.start + sec.length;
-                }
-            }
-        }
-
-        // Add call targets as procedures
-        var proc_set = std.AutoHashMap(u64, void).init(allocator);
-        defer proc_set.deinit();
-        for (doc.procedures.items) |p| {
-            proc_set.put(p.entry, {}) catch {};
-        }
-        const call_targets = try xrefs.getCallTargets(allocator);
-        defer allocator.free(call_targets);
-        for (call_targets) |target| {
-            if (doc.codeRangeEnd(target) == null or !doc.permitsProcedureStart(target)) continue;
-            if (target < text_start or target >= text_end) continue;
-            if (!proc_set.contains(target)) {
-                proc_set.put(target, {}) catch {};
-                doc.procedures.append(.{ .entry = target, .size = 0, .name = null }) catch {};
-            }
-        }
-    } else if (doc.arch == .x86) {
-        // v7.13.0 B1+B2 — x86-32 (i386) PE binaries.
-        // Pre-fix: no lean sweep ran for .x86 → 0 procs, 0 string_refs.
-        _ = try disassembler.disassembleDocumentLeanX86(allocator, doc, &xrefs);
-
-        var text_start: u64 = 0;
-        var text_end: u64 = 0;
-        for (doc.segments) |seg| {
-            if (!seg.permissions.execute) continue;
-            for (seg.sections) |sec| {
-                if (std.mem.eql(u8, sec.name, "__text") or
-                    std.mem.eql(u8, sec.name, ".text"))
-                {
-                    text_start = sec.start;
-                    text_end = sec.start + sec.length;
-                }
-            }
-        }
-
-        // Add call targets as procedures (same logic as other archs).
-        var proc_set = std.AutoHashMap(u64, void).init(allocator);
-        defer proc_set.deinit();
-        for (doc.procedures.items) |p| {
-            proc_set.put(p.entry, {}) catch {};
-        }
-        const call_targets = try xrefs.getCallTargets(allocator);
-        defer allocator.free(call_targets);
-        for (call_targets) |target| {
-            if (doc.codeRangeEnd(target) == null or !doc.permitsProcedureStart(target)) continue;
-            if (target < text_start or target >= text_end) continue;
-            if (!proc_set.contains(target)) {
-                proc_set.put(target, {}) catch {};
-                doc.procedures.append(.{ .entry = target, .size = 0, .name = null }) catch {};
-            }
-        }
+            _ = try disassembler.disassembleDocumentLean(allocator, doc, arm64_decoder.decodeInstruction, &xrefs);
+        },
+        .arm32 => _ = try disassembler.disassembleDocumentLean32(allocator, doc, &xrefs),
+        .mips32 => try disassembler.disassembleDocumentLeanMips32(allocator, doc, &xrefs, data),
+        .x86_64 => _ = try disassembler.disassembleDocumentLeanX86_64(allocator, doc, &xrefs),
+        .x86 => _ = try disassembler.disassembleDocumentLeanX86(allocator, doc, &xrefs),
     }
+    runtime.logLoadPhase(io, "disasm_done", phase_start);
+    try xrefs.finalizeChecked();
+    runtime.logLoadPhase(io, "xrefs_done", phase_start);
 
-    logPhase(io, "disasm_done", phase_start);
-
-    // Step 2: Detect procedures via call targets + entry point + prologue
-    // All sources are now filtered: call targets within __text only,
-    // prologue scan restricted to __text/STP X29,X30 only.
-    const text_procedures = if (doc.arch == .arm64 or doc.arch == .arm32 or doc.arch == .mips32 or doc.arch == .x86_64 or doc.arch == .x86)
-        try proc_detector.detectProcedures(allocator, doc, &xrefs)
-    else
-        try allocator.alloc(proc_detector.DetectedProcedure, 0);
-    defer allocator.free(text_procedures);
+    const original_count = doc.procedures.items.len;
+    errdefer doc.procedures.shrinkRetainingCapacity(original_count);
+    const text_procedures = try proc_detector.detectProceduresForLoad(allocator, doc, &xrefs);
+    var all_procs = std.array_list.Managed(proc_detector.DetectedProcedure).fromOwnedSlice(allocator, text_procedures);
+    errdefer all_procs.deinit();
 
     // Step 2b: Count stub trampolines (__auth_stubs, __stubs) as procedures.
     // Each stub is a callable entry point (import trampoline). Hopper counts these.
@@ -365,10 +136,9 @@ fn analyzeWithOptions(
         }
     }
 
-    // Merge text procedures + stub count into final result
-    var all_procs = std.array_list.Managed(proc_detector.DetectedProcedure).init(allocator);
-    errdefer all_procs.deinit();
-    try all_procs.appendSlice(text_procedures);
+    // Grow the detector's result directly. No second list of text procedures
+    // needs to remain live during string detection.
+    try all_procs.ensureTotalCapacityPrecise(text_procedures.len + stub_count);
 
     // Add stub entries as symbol-sourced procedures
     for (doc.segments) |seg| {
@@ -395,19 +165,19 @@ fn analyzeWithOptions(
     // Note: stub→import mapping for Mach-O is done in the loader via the
     // indirect symbol table (reserved1 + dysymtab). ELF PLT mapping is TODO.
 
-    logPhase(io, "procedures_done", phase_start);
+    runtime.logLoadPhase(io, "procedures_done", phase_start);
 
     // Step 3: Detect strings — uniform min_len=4 across all sections, no gap scanning
     var detected_strings = try strings_mod.detectAllStrings(allocator, doc);
     errdefer detected_strings.deinit();
 
-    logPhase(io, "strings_done", phase_start);
+    runtime.logLoadPhase(io, "strings_done", phase_start);
 
     // Loading builds binary evidence only. IR, inferred types, and structured
     // derived views are computed by explicit analysis requests, never speculatively.
     const lift_success = false;
 
-    logPhase(io, "analyze_done", phase_start);
+    runtime.logLoadPhase(io, "analyze_done", phase_start);
 
     return .{
         .procedures = procedures,
@@ -756,4 +526,46 @@ fn freeTypeRecoveryInline(
         allocator.free(s.name);
     }
     allocator.free(tr.structs);
+}
+
+fn checkPipelineAllocations(allocator: std.mem.Allocator) !void {
+    const t = std.testing;
+    var data: [36]u8 = @splat(0);
+    // Two calls to the same interior entry, one back to the named entry.
+    std.mem.writeInt(u32, data[0..4], 0x94000002, .little);
+    std.mem.writeInt(u32, data[4..8], 0x94000001, .little);
+    std.mem.writeInt(u32, data[8..12], 0x97fffffe, .little);
+    std.mem.writeInt(u32, data[12..16], 0xd65f03c0, .little);
+    @memcpy(data[28..34], "marker");
+    var sections = [_]types.Section{
+        .{ .name = "__text", .start = 0x1000, .length = 16 },
+        .{ .name = "__stubs", .start = 0x1010, .length = 12, .file_offset = 16 },
+        .{ .name = "__cstring", .start = 0x101c, .length = 8, .file_offset = 28 },
+    };
+    var segments = [_]types.Segment{.{ .name = "__TEXT", .start = 0x1000, .length = data.len, .sections = &sections, .permissions = .{ .execute = true, .read = true } }};
+    var doc = types.Document.init(allocator, 1, "synthetic", &data);
+    defer doc.deinit();
+    doc.entry_point = 0x1000;
+    doc.segments = &segments;
+    try doc.procedures.append(.{ .entry = 0x1000, .size = 16, .name = "existing" });
+    var result = analyzeLean(allocator, t.io, &doc, &data) catch |err| {
+        try t.expectEqual(@as(usize, 1), doc.procedures.items.len);
+        try t.expectEqualStrings("existing", doc.procedures.items[0].name.?);
+        return err;
+    };
+    defer result.deinit(allocator);
+    try t.expect(result.xrefs.sorted_finalized);
+    try t.expectEqual(@as(usize, 3), result.xrefCount());
+    try t.expectEqual(@as(usize, 2), result.xrefs.getRefsTo(0x1008).len);
+    try t.expectEqual(@as(usize, 2), doc.procedures.items.len);
+    try t.expectEqual(@as(usize, 2), result.procedureCount());
+    try t.expectEqual(@as(usize, 3), result.totalProcedureCount());
+    try t.expectEqual(proc_detector.ProcedureSource.entry_point, result.procedures[0].source);
+    try t.expectEqual(proc_detector.ProcedureSource.call_target, result.procedures[1].source);
+    try t.expectEqual(@as(u64, 0x1010), result.procedures[2].entry);
+    try t.expectEqual(@as(usize, 1), result.stringCount());
+}
+
+test "pipeline shares finalized calls, rolls back document additions and releases buffers on OOM" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkPipelineAllocations, .{});
 }

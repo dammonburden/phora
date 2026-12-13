@@ -87,7 +87,7 @@ const FmtBuf = struct {
         const remaining = 128 - @as(usize, self.pos);
         if (remaining == 0) return;
         const slice = self.buf[self.pos..128];
-        const result = std.fmt.bufPrint(slice, fmt, args) catch {
+        const result = std.mem.print(slice, fmt, args) catch {
             return;
         };
         self.pos += @intCast(result.len);
@@ -1889,7 +1889,7 @@ test "signed imm16 exhausts branch word scaling and signed operands" {
         std.mem.writeInt(u32, &raw, 0x27bd0000 | imm, .little); // addiu $sp, $sp
         const arithmetic = decode(&raw, 0x100000);
         var operands: [64]u8 = undefined;
-        const expected = try std.fmt.bufPrint(&operands, "$sp, $sp, {d}", .{signed});
+        const expected = try std.mem.print(&operands, "$sp, $sp, {d}", .{signed});
         try std.testing.expectEqualStrings(expected, arithmetic.getOperands());
     }
 }
@@ -1906,7 +1906,7 @@ test "signed load store imm16 boundaries cover integer and floating operands" {
             std.mem.writeInt(u32, &raw, case[0] | immediate, .little);
             const result = decode(&raw, 0x1000);
             var operands: [64]u8 = undefined;
-            const expected = try std.fmt.bufPrint(&operands, "{s}, {d}($sp)", .{ case[2], signed });
+            const expected = try std.mem.print(&operands, "{s}, {d}($sp)", .{ case[2], signed });
             try std.testing.expectEqualStrings(case[1], result.mnemonic);
             try std.testing.expectEqualStrings(expected, result.getOperands());
         }
@@ -1969,7 +1969,7 @@ test "VFPU scalar and quad transfers exhaust aligned offsets and register high b
                 std.mem.writeInt(u32, &raw, word, .little);
                 const result = decode(&raw, 0x1000);
                 var operands: [64]u8 = undefined;
-                const expected = try std.fmt.bufPrint(&operands, "$v{d}, {d}($sp){s}", .{ register, offset, if (writeback) ", wb" else "" });
+                const expected = try std.mem.print(&operands, "$v{d}, {d}($sp){s}", .{ register, offset, if (writeback) ", wb" else "" });
                 try std.testing.expectEqualStrings(case[1], result.mnemonic);
                 try std.testing.expectEqualStrings(expected, result.getOperands());
             }

@@ -239,9 +239,9 @@ test "join and self loop retain updated writer instead of initializer" {
     var w = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer w.deinit();
     try write(&w.writer, &bs, &es, words, 4096, 2, 3, 0);
-    try std.testing.expect(std.mem.indexOf(u8, w.written(), "\"read_at\":\"0x100c\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, w.written(), "\"reaching_writes\":[\"0x1004\"]") != null);
-    try std.testing.expect(std.mem.indexOf(u8, w.written(), "\"reaching_writes\":[\"0x1000\"]") != null);
+    try std.testing.expect(std.mem.find(u8, w.written(), "\"read_at\":\"0x100c\"") != null);
+    try std.testing.expect(std.mem.find(u8, w.written(), "\"reaching_writes\":[\"0x1004\"]") != null);
+    try std.testing.expect(std.mem.find(u8, w.written(), "\"reaching_writes\":[\"0x1000\"]") != null);
 }
 test "unknown call missing bytes and no-write cycles cannot forward initializer" {
     const bs = [_]types.BasicBlock{ block(0, 4), block(4, 4), block(8, 4) };
@@ -261,7 +261,7 @@ test "graph budget and output allocation failures remain explicit" {
     var w = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer w.deinit();
     try write(&w.writer, &huge, &.{}, TestWords{ .values = &.{} }, 0, 0, 1, 0);
-    try std.testing.expect(std.mem.indexOf(u8, w.written(), "omitted_graph_budget") != null);
+    try std.testing.expect(std.mem.find(u8, w.written(), "omitted_graph_budget") != null);
     var empty: [0]u8 = .{};
     var fixed = std.heap.FixedBufferAllocator.init(&empty);
     var fail = std.Io.Writer.Allocating.init(fixed.allocator());

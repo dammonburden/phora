@@ -317,7 +317,7 @@ test "predecessor bindings distinguish initialization and each carried update" {
     var w = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer w.deinit();
     try writeBlockText(&w.writer, &ev, &bs, &es, 4096, 1, 0, &budget);
-    try std.testing.expect(std.mem.indexOf(u8, w.written(), "x11@in_0x1004: via 0x1000 = zext32(w11@0x1000) [u32 literal 1]; via 0x1004 = zext32(w11@0x1004)") != null);
+    try std.testing.expect(std.mem.find(u8, w.written(), "x11@in_0x1004: via 0x1000 = zext32(w11@0x1000) [u32 literal 1]; via 0x1004 = zext32(w11@0x1004)") != null);
     try std.testing.expectEqual(@as(usize, 1), budget.bindings);
     const exit = resolve(&ev, &bs, &es, 1, 11, 0, &budget);
     try std.testing.expectEqual(@as(usize, 1), exit.count);
@@ -375,9 +375,9 @@ test "join alternatives and function entry reentry keep separate meanings" {
     var w = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer w.deinit();
     try writeBlockText(&w.writer, &ev, &bs, &es, 0, 4, 16, &budget);
-    try std.testing.expect(std.mem.indexOf(u8, w.written(), "on function entry = x5@function_entry") != null);
-    try std.testing.expect(std.mem.indexOf(u8, w.written(), "via 0xc possible{zext32(w5@0x4) [u32 literal 1], x5@0x8 [u64 literal 18446744073709551615]}") != null);
-    try std.testing.expect(std.mem.indexOf(u8, w.written(), "via 0x10 = x5@0x10") != null);
+    try std.testing.expect(std.mem.find(u8, w.written(), "on function entry = x5@function_entry") != null);
+    try std.testing.expect(std.mem.find(u8, w.written(), "via 0xc possible{zext32(w5@0x4) [u32 literal 1], x5@0x8 [u64 literal 18446744073709551615]}") != null);
+    try std.testing.expect(std.mem.find(u8, w.written(), "via 0x10 = x5@0x10") != null);
 }
 
 test "pair second load destination and second store source join bindings" {

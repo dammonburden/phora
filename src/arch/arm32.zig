@@ -196,7 +196,7 @@ const FmtBuf = struct {
         const remaining = 128 - @as(usize, self.pos);
         if (remaining == 0) return;
         const slice = self.buf[self.pos..128];
-        const result = std.fmt.bufPrint(slice, fmt, args) catch {
+        const result = std.mem.print(slice, fmt, args) catch {
             return;
         };
         self.pos += @intCast(result.len);
@@ -1378,7 +1378,7 @@ test "Thumb modified immediate expansion exhausts 4096 encodings" {
         const decoded = decode(&raw, 0x1000);
         try std.testing.expectEqualStrings("and.w", decoded.mnemonic);
         var expected_text: [64]u8 = undefined;
-        const text = try std.fmt.bufPrint(&expected_text, "r2, r1, #0x{x}", .{expected});
+        const text = try std.mem.print(&expected_text, "r2, r1, #0x{x}", .{expected});
         try std.testing.expectEqualStrings(text, decoded.getOperands());
     }
 }

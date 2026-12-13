@@ -389,7 +389,7 @@ test "local versions retain current carried operands and each instruction" {
     for (words, 0..) |word, i| std.mem.writeInt(u32, bytes[i * 4 ..][0..4], word, .little);
     const summary = try writeBlockJson(&out.writer, 0x2000, &bytes, &.{ 0x2000, 0x2014 }, .{});
     try std.testing.expectEqual(@as(usize, 0), summary.opaque_steps);
-    for ([_][]const u8{ "w13@0x2008 = u32(w13@0x2000 - lo32(x11@in_0x2000))", "w11@0x200c = u32(w13@0x2008 + lsl3(lo32(x11@in_0x2000)))", "!Z(NZCV@0x2004)", "0x200c", "ab0d0b0b" }) |needle| try std.testing.expect(std.mem.indexOf(u8, out.written(), needle) != null);
+    for ([_][]const u8{ "w13@0x2008 = u32(w13@0x2000 - lo32(x11@in_0x2000))", "w11@0x200c = u32(w13@0x2008 + lsl3(lo32(x11@in_0x2000)))", "!Z(NZCV@0x2004)", "0x200c", "ab0d0b0b" }) |needle| try std.testing.expect(std.mem.find(u8, out.written(), needle) != null);
     const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, out.written(), .{});
     defer parsed.deinit();
 }
@@ -401,7 +401,7 @@ test "reserved variants calls and unknown words are barriers" {
     const bytes = [_]u8{ 0, 0, 0, 0x94, 0x4b, 0x04, 0x02, 0x0b };
     const summary = try writeBlockJson(&out.writer, 0, &bytes, &.{}, .{});
     try std.testing.expectEqual(@as(usize, 1), summary.opaque_steps);
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "lo32(x2@opaque_0x0)") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "lo32(x2@opaque_0x0)") != null);
 }
 
 test "limits and invalid blocks are explicit and bounded" {
@@ -494,12 +494,12 @@ test "text preserves aliases, simultaneous writeback and opaque flag provenance"
         "x1@0x3008 = u64(zero_extend(load64(address=x19@in_0x3000 + (40))))",
         "x19@0x3008 = u64(x19@in_0x3000 + (40))",
         "if !Z(NZCV@opaque_0x3014) then goto 0x301c else goto 0x3020",
-    }) |needle| try std.testing.expect(std.mem.indexOf(u8, out.written(), needle) != null);
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "store64(address=x1@0x3008 + (0)) <- low64(x2@in_0x3000); x1@0x300c = u64(x1@0x3008 + (8))") != null);
+    }) |needle| try std.testing.expect(std.mem.find(u8, out.written(), needle) != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "store64(address=x1@0x3008 + (0)) <- low64(x2@in_0x3000); x1@0x300c = u64(x1@0x3008 + (8))") != null);
     for (words, 0..) |_, i| {
         var token: [32]u8 = undefined;
-        const address = try std.fmt.bufPrint(&token, "0x{x} [", .{0x3000 + i * 4});
-        try std.testing.expect(std.mem.indexOf(u8, out.written(), address) != null);
+        const address = try std.mem.print(&token, "0x{x} [", .{0x3000 + i * 4});
+        try std.testing.expect(std.mem.find(u8, out.written(), address) != null);
     }
 }
 
@@ -604,14 +604,14 @@ test "composition summaries are bounded and absent for omitted instructions" {
     var out = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer out.deinit();
     _ = try writeBlockText(&out.writer, 0x4000, &bytes, &.{}, .{});
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "u32(lo32(x3@in_0x4000) + 7*lo32(x2@in_0x4000))") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "u32(lo32(x3@in_0x4000) + 7*lo32(x2@in_0x4000))") != null);
     out.clearRetainingCapacity();
     _ = try writeBlockText(&out.writer, 0x4000, &bytes, &.{}, .{ .max_steps = 2 });
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "Local modular composition") == null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "Local modular composition") == null);
     out.clearRetainingCapacity();
     _ = try writeBlockJson(&out.writer, 0x4000, &bytes, &.{}, .{ .max_steps = 0 });
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "omitted_step_limit; no outgoing composition inferred") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"local_modular_composition\":") == null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "omitted_step_limit; no outgoing composition inferred") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"local_modular_composition\":") == null);
     var state = affine.State.init();
     for (0..9) |reg| {
         const e = Effect{ .op = .add, .width = 64, .dst = @intCast(reg), .src = .{ @intCast(reg), 31, 31 }, .immediate = 1 };
@@ -631,8 +631,8 @@ test "incoming register and flag names differ between blocks" {
     defer out.deinit();
     _ = try writeBlockText(&out.writer, 0x7000, &bytes, &.{}, .{});
     _ = try writeBlockText(&out.writer, 0x8000, &bytes, &.{}, .{});
-    for ([_][]const u8{ "x2@in_0x7000", "x2@in_0x8000", "NZCV@in_0x7000", "NZCV@in_0x8000", "u32(lo32(x3@in_0x7000) + 7*lo32(x2@in_0x7000))", "u32(lo32(x3@in_0x8000) + 7*lo32(x2@in_0x8000))" }) |needle| try std.testing.expect(std.mem.indexOf(u8, out.written(), needle) != null);
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "@entry") == null);
+    for ([_][]const u8{ "x2@in_0x7000", "x2@in_0x8000", "NZCV@in_0x7000", "NZCV@in_0x8000", "u32(lo32(x3@in_0x7000) + 7*lo32(x2@in_0x7000))", "u32(lo32(x3@in_0x8000) + 7*lo32(x2@in_0x8000))" }) |needle| try std.testing.expect(std.mem.find(u8, out.written(), needle) != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "@entry") == null);
 }
 
 test "pair equations keep before-write addresses and both data versions" {
@@ -650,7 +650,7 @@ test "pair equations keep before-write addresses and both data versions" {
         "x12@0x900c = u64(zero_extend(load64(address=x3@0x9008 + (-64)))); x13@0x900c = u64(zero_extend(load64(address=x3@0x9008 + (-56)))); x3@0x900c = u64(x3@0x9008 + (-64))",
         "x2@0x9010 = u64(zero_extend(load64(address=x3@0x900c + (24)))); x3@0x9010 = u64(zero_extend(load64(address=x3@0x900c + (32))))",
         "x4@0x9014 = u64(x3@0x9010 + 1)",
-    }) |needle| try std.testing.expect(std.mem.indexOf(u8, out.written(), needle) != null);
+    }) |needle| try std.testing.expect(std.mem.find(u8, out.written(), needle) != null);
 }
 
 test "pair post index zero extends both W results and keeps SP distinct from ZR" {
@@ -670,14 +670,14 @@ test "pair post index zero extends both W results and keeps SP distinct from ZR"
         "w2@0xa000 = u32(zero_extend(load32(address=x3@in_0xa000 + (4))))",
         "x3@0xa000 = u64(x3@in_0xa000 + (8))",
         "x4@0xa004 = u64(zext32(w1@0xa000) + zext32(w2@0xa000))",
-    }) |needle| try std.testing.expect(std.mem.indexOf(u8, out.written(), needle) != null);
+    }) |needle| try std.testing.expect(std.mem.find(u8, out.written(), needle) != null);
     out.clearRetainingCapacity();
     const sp_load = decode(0xa9ff7fe0).?; // LDP X0,XZR,[SP,#-16]!
     try equation(&out.writer, state, sp_load, 0xa008, 0xa008);
     update(&state, sp_load, 0xa008);
     try std.testing.expectEqual(@as(?u64, 0xa008), state.regs[31].step);
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "discard = u64(zero_extend(load64(address=sp@in_0xa000 + (-8))))") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "sp@0xa008 = u64(sp@in_0xa000 + (-16))") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "discard = u64(zero_extend(load64(address=sp@in_0xa000 + (-8))))") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "sp@0xa008 = u64(sp@in_0xa000 + (-16))") != null);
     out.clearRetainingCapacity();
     const before_sp = state.regs[31];
     const sp_offset = decode(0xa9407fe1).?; // LDP X1,XZR,[SP] -- no writeback
@@ -686,7 +686,7 @@ test "pair post index zero extends both W results and keeps SP distinct from ZR"
     try std.testing.expectEqualDeep(before_sp, state.regs[31]);
     const zr_store = decode(0xa9bf7fff).?; // STP XZR,XZR,[SP,#-16]!
     try equation(&out.writer, state, zr_store, 0xa010, 0xa010);
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "<- low64(0)") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "<- low64(0)") != null);
 }
 
 test "unsupported pair forms are explicit JSON opaque barriers" {
@@ -697,9 +697,9 @@ test "unsupported pair forms are explicit JSON opaque barriers" {
     defer out.deinit();
     const summary = try writeBlockJson(&out.writer, 0xb000, &bytes, &.{}, .{});
     try std.testing.expectEqual(@as(usize, 6), summary.opaque_steps);
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"status\":\"opaque_barrier\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "opaque effects, memory and control flow") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "x3@0xb018 = u64(x3@opaque_0xb014 + 1)") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"status\":\"opaque_barrier\"") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "opaque effects, memory and control flow") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "x3@0xb018 = u64(x3@opaque_0xb014 + 1)") != null);
     const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, out.written(), .{});
     defer parsed.deinit();
 }

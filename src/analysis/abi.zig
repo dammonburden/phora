@@ -115,10 +115,10 @@ pub fn candidateArguments(allocator: std.mem.Allocator, instructions: []const ty
         if (!store and !compare and !pair_load and !load and !move and !arithmetic) break;
         // Updating an argument base is also a write; leave such instructions
         // outside this simple prefix analysis instead of ignoring writeback.
-        if (std.mem.indexOfScalar(u8, inst.operands, '!') != null or std.mem.indexOf(u8, inst.operands, "],") != null) break;
+        if (std.mem.findScalar(u8, inst.operands, '!') != null or std.mem.find(u8, inst.operands, "],") != null) break;
         const operands = split(inst.operands);
         if (operands.count == 0) break;
-        const first_memory = std.mem.indexOfScalar(u8, operands.parts[0], '[') != null;
+        const first_memory = std.mem.findScalar(u8, operands.parts[0], '[') != null;
         if (store or compare or first_memory) {
             for (operands.parts[0..operands.count]) |part| try noteReads(allocator, &out, part, inst.address, abi, &written, &observed);
         } else {
@@ -174,8 +174,8 @@ fn sameRegister(token: []const u8, reg: []const u8) bool {
         if (token.len < 2) return false;
         const c = std.ascii.toLower(token[0]);
         if (reg[0] == 'x' and c != 'x' and c != 'w') return false;
-        if (reg[0] == 'v' and std.mem.indexOfScalar(u8, "vbhsdq", c) == null) return false;
-        const end = std.mem.indexOfScalar(u8, token, '.') orelse token.len;
+        if (reg[0] == 'v' and std.mem.findScalar(u8, "vbhsdq", c) == null) return false;
+        const end = std.mem.findScalar(u8, token, '.') orelse token.len;
         return eq(token[1..end], reg[1..]);
     }
     const aliases = [_][]const []const u8{

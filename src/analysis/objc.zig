@@ -259,7 +259,7 @@ fn parseMethodList(
         }
 
         // Format as -[ClassName methodName]
-        const full_name = std.fmt.allocPrint(allocator, "-[{s} {s}]", .{ class_name, method_name }) catch method_name;
+        const full_name = allocator.print("-[{s} {s}]", .{ class_name, method_name }) catch method_name;
 
         try methods.append(.{
             .name = method_name,
@@ -444,7 +444,7 @@ fn readCString(data: []const u8, segments: []const types.Segment, vm_addr: u64) 
     if (file_offset >= data.len) return null;
 
     const remaining = data[file_offset..];
-    const null_pos = std.mem.indexOfScalar(u8, remaining, 0) orelse return null;
+    const null_pos = std.mem.findScalar(u8, remaining, 0) orelse return null;
     if (null_pos == 0) return null;
     return remaining[0..null_pos];
 }

@@ -127,8 +127,8 @@ const ParsedRef = struct {
 /// Width hint and any qualifying prefixes (`byte ptr`) are not consumed here.
 fn parseMemRef(operand: []const u8) ?ParsedRef {
     // Find the opening '['.
-    const lb = std.mem.indexOfScalar(u8, operand, '[') orelse return null;
-    const rb_rel = std.mem.indexOfScalarPos(u8, operand, lb + 1, ']') orelse return null;
+    const lb = std.mem.findScalar(u8, operand, '[') orelse return null;
+    const rb_rel = std.mem.findScalarPos(u8, operand, lb + 1, ']') orelse return null;
     const inner = std.mem.trim(u8, operand[lb + 1 .. rb_rel], " \t");
     if (inner.len == 0) return null;
 
@@ -286,9 +286,9 @@ pub fn recover(
             break :blk false;
         };
         const base = if (any_neg)
-            try std.fmt.allocPrint(allocator, "frame_{d}", .{sz})
+            try allocator.print("frame_{d}", .{sz})
         else
-            try std.fmt.allocPrint(allocator, "s_{d}", .{sz});
+            try allocator.print("s_{d}", .{sz});
         const gop = try name_counts.getOrPut(base);
         if (!gop.found_existing) {
             gop.value_ptr.* = 1;
@@ -296,7 +296,7 @@ pub fn recover(
         } else {
             gop.value_ptr.* += 1;
             const n = gop.value_ptr.*;
-            g.struct_name = try std.fmt.allocPrint(allocator, "{s}_{c}", .{ base, @as(u8, 'a' + @as(u8, @intCast(n - 1))) });
+            g.struct_name = try allocator.print("{s}_{c}", .{ base, @as(u8, 'a' + @as(u8, @intCast(n - 1))) });
             // Don't free `base` here — it's still the key in name_counts.
         }
         for (g.members.items) |m| m.struct_name = g.struct_name;
@@ -312,9 +312,9 @@ pub fn recover(
             // v7.9.0: negative offsets get `f_n<abs>` so the field name is a
             // valid C identifier (e.g. `f_n20` for offset -0x20).
             const name = if (f.offset < 0)
-                try std.fmt.allocPrint(allocator, "f_n{x:0>2}", .{@as(u32, @intCast(-f.offset))})
+                try allocator.print("f_n{x:0>2}", .{@as(u32, @intCast(-f.offset))})
             else
-                try std.fmt.allocPrint(allocator, "f_{x:0>2}", .{@as(u32, @intCast(f.offset))});
+                try allocator.print("f_{x:0>2}", .{@as(u32, @intCast(f.offset))});
             named_fields[j] = .{
                 .offset = f.offset,
                 .width = f.width,
@@ -328,7 +328,7 @@ pub fn recover(
         }
         var origins = std.array_list.Managed([]const u8).init(allocator);
         for (g.members.items) |m| {
-            const key = try std.fmt.allocPrint(allocator, "0x{x}:{s}", .{ m.func_addr, m.var_name });
+            const key = try allocator.print("0x{x}:{s}", .{ m.func_addr, m.var_name });
             try origins.append(key);
         }
         structs[i] = .{
@@ -343,7 +343,7 @@ pub fn recover(
     var variable_types = std.StringHashMap([]const u8).init(allocator);
     for (var_store.items) |info| {
         if (info.struct_name) |sn| {
-            const key = try std.fmt.allocPrint(allocator, "0x{x}:{s}", .{ info.func_addr, info.var_name });
+            const key = try allocator.print("0x{x}:{s}", .{ info.func_addr, info.var_name });
             try variable_types.put(key, sn);
         }
     }
@@ -477,7 +477,7 @@ fn ensureVarInfo(
     func_addr: u64,
     var_name: []const u8,
 ) !*VarInfo {
-    const key = try std.fmt.allocPrint(allocator, "0x{x}:{s}", .{ func_addr, var_name });
+    const key = try allocator.print("0x{x}:{s}", .{ func_addr, var_name });
     const gop = try var_map.getOrPut(key);
     if (!gop.found_existing) {
         const info = try allocator.create(VarInfo);

@@ -166,7 +166,7 @@ const FmtBuf = struct {
         const remaining = 128 - @as(usize, self.pos);
         if (remaining == 0) return;
         const slice = self.buf[self.pos..128];
-        const result = std.fmt.bufPrint(slice, fmt, args) catch return;
+        const result = std.mem.print(slice, fmt, args) catch return;
         self.pos += @intCast(result.len);
     }
 

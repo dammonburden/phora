@@ -23,16 +23,16 @@ pub const ProcCandidate = struct {
 /// E.g., "cheat|exploit|hack" matches if any of the sub-patterns match.
 fn substringMatchMulti(haystack: []const u8, pattern: []const u8) bool {
     // Check if pattern contains '|' for multi-pattern OR matching
-    if (std.mem.indexOf(u8, pattern, "|") == null) {
-        return std.mem.indexOf(u8, haystack, pattern) != null;
+    if (std.mem.find(u8, pattern, "|") == null) {
+        return std.mem.find(u8, haystack, pattern) != null;
     }
 
     // Split on '|' and check each sub-pattern
     var rest: []const u8 = pattern;
     while (rest.len > 0) {
-        const sep_pos = std.mem.indexOf(u8, rest, "|");
+        const sep_pos = std.mem.find(u8, rest, "|");
         const sub = if (sep_pos) |pos| rest[0..pos] else rest;
-        if (sub.len > 0 and std.mem.indexOf(u8, haystack, sub) != null) {
+        if (sub.len > 0 and std.mem.find(u8, haystack, sub) != null) {
             return true;
         }
         if (sep_pos) |pos| {
@@ -108,6 +108,11 @@ pub const Database = struct {
     /// Monotonic snapshot counter — incremented on every mutation.
     /// Agents use this for snapshot isolation (detect stale reads).
     snapshot_id: u64 = 0,
+    /// Sorted view of `procedures` for O(log n) address lookups. Backward call graph
+    /// traversal uses this index to avoid scanning every procedure for each caller edge.
+    /// Built on demand and refreshed when the snapshot ID or procedure count changes.
+    proc_index: ProcIndex = .{},
+    proc_index_mutex: std.Io.Mutex = .init,
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io) Database {
         return .{
@@ -161,6 +166,7 @@ pub const Database = struct {
         self.ir_arena.deinit(); // frees all cached-IR content in one shot
         self.cfg_cache.deinit();
         self.cfg_arena.deinit();
+        self.proc_index.free(self.allocator);
     }
 
     // ========================================================================
@@ -180,7 +186,150 @@ pub const Database = struct {
     /// ranked by confidence. Callers get visibility into ambiguity.
     const CandidateResult = struct { items: [3]ProcCandidate, count: u8 };
 
+    const ProcIndex = struct {
+        snapshot: u64 = std.math.maxInt(u64),
+        count: usize = 0,
+        /// Entries of all procedures, ascending, with their sizes.
+        entries: []u64 = &.{},
+        sizes: []u64 = &.{},
+        /// max_end[i] = max(entry + size) over sized procedures in entries[0..i+1]; lets a
+        /// backward scan stop as soon as no earlier procedure can still contain the address.
+        max_end: []u64 = &.{},
+        /// Entries of procedures with unknown size (size == 0), ascending.
+        unsized: []u64 = &.{},
+
+        fn free(self: *ProcIndex, a: std.mem.Allocator) void {
+            a.free(self.entries);
+            a.free(self.sizes);
+            a.free(self.max_end);
+            a.free(self.unsized);
+            self.* = .{};
+        }
+    };
+
+    /// Rebuild `proc_index` if the procedure set changed. Caller holds proc_index_mutex.
+    fn refreshProcIndex(self: *Database) !void {
+        const n = self.procedures.count();
+        if (self.proc_index.snapshot == self.snapshot_id and self.proc_index.count == n) return;
+        self.proc_index.free(self.allocator);
+        const Pair = struct { entry: u64, size: u64 };
+        const pairs = try self.allocator.alloc(Pair, n);
+        defer self.allocator.free(pairs);
+        var it = self.procedures.valueIterator();
+        var k: usize = 0;
+        var unsized_n: usize = 0;
+        while (it.next()) |proc| : (k += 1) {
+            pairs[k] = .{ .entry = proc.entry, .size = proc.size };
+            if (proc.size == 0) unsized_n += 1;
+        }
+        std.mem.sort(Pair, pairs, {}, struct {
+            fn lt(_: void, x: Pair, y: Pair) bool {
+                return x.entry < y.entry;
+            }
+        }.lt);
+        var idx: ProcIndex = .{ .snapshot = self.snapshot_id, .count = n };
+        errdefer idx.free(self.allocator);
+        idx.entries = try self.allocator.alloc(u64, n);
+        idx.sizes = try self.allocator.alloc(u64, n);
+        idx.max_end = try self.allocator.alloc(u64, n);
+        idx.unsized = try self.allocator.alloc(u64, unsized_n);
+        var running: u64 = 0;
+        var u: usize = 0;
+        for (pairs, 0..) |pr, i| {
+            idx.entries[i] = pr.entry;
+            idx.sizes[i] = pr.size;
+            if (pr.size > 0) running = @max(running, pr.entry +| pr.size);
+            idx.max_end[i] = running;
+            if (pr.size == 0) {
+                idx.unsized[u] = pr.entry;
+                u += 1;
+            }
+        }
+        self.proc_index = idx;
+    }
+
+    /// Number of elements of `sorted` that are <= value.
+    fn countAtMost(sorted: []const u64, value: u64) usize {
+        var lo: usize = 0;
+        var hi: usize = sorted.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (sorted[mid] <= value) lo = mid + 1 else hi = mid;
+        }
+        return lo;
+    }
+
     pub fn getProcedureCandidates(self: *const Database, address: u64, max: u8) CandidateResult {
+        var result: CandidateResult = .{ .items = undefined, .count = 0 };
+        const cap = @min(max, 3);
+
+        // Pass 1: sized procedures whose [entry, entry+size) contains address → exact when the
+        // address is the entry, else high. Pass 2 (only if pass 1 found nothing): the nearest
+        // unsized (size=0) procedure entry at or below address → medium. Both use the sorted
+        // index; the result matches the old full scans except that overlapping pass-1 matches
+        // are now ranked like pass 3 (closest entry first) instead of in hash-map order.
+        @constCast(self).proc_index_mutex.lockUncancelable(self.io);
+        defer @constCast(self).proc_index_mutex.unlock(self.io);
+        @constCast(self).refreshProcIndex() catch return self.getProcedureCandidatesScan(address, max);
+        const idx = &self.proc_index;
+        var pos = countAtMost(idx.entries, address);
+        while (pos > 0 and result.count < cap) {
+            pos -= 1;
+            if (idx.max_end[pos] <= address) break;
+            const size = idx.sizes[pos];
+            if (size > 0 and address < idx.entries[pos] +| size) {
+                const proc = self.procedures.get(idx.entries[pos]) orelse continue;
+                result.items[result.count] = .{
+                    .proc = proc,
+                    .confidence = if (address == proc.entry) .exact else .high,
+                    .source = .sized_range,
+                };
+                result.count += 1;
+            }
+        }
+
+        if (result.count == 0) {
+            const q = countAtMost(idx.unsized, address);
+            if (q > 0) {
+                if (self.procedures.get(idx.unsized[q - 1])) |b| {
+                    result.items[0] = .{ .proc = b, .confidence = .medium, .source = .nearest_entry };
+                    result.count = 1;
+                }
+            }
+        }
+
+        // Pass 3: rank by proximity — if we have multiple candidates, sort
+        // so the closest entry is first (already the case from pass 2 since
+        // we only add one nearest-entry candidate, but future passes for
+        // section_clamped / call_target may add more).
+        if (result.count > 1) {
+            // Simple insertion sort by confidence descending, then proximity.
+            var i: u8 = 1;
+            while (i < result.count) : (i += 1) {
+                var j: u8 = i;
+                while (j > 0) {
+                    const a_conf = @backingInt(result.items[j].confidence);
+                    const b_conf = @backingInt(result.items[j - 1].confidence);
+                    if (a_conf > b_conf or
+                        (a_conf == b_conf and
+                            absDiff(result.items[j].proc.entry, address) <
+                                absDiff(result.items[j - 1].proc.entry, address)))
+                    {
+                        const tmp = result.items[j];
+                        result.items[j] = result.items[j - 1];
+                        result.items[j - 1] = tmp;
+                    }
+                    j -= 1;
+                }
+            }
+        }
+
+        return result;
+    }
+
+    /// The original full-scan lookup: fallback when the index cannot be allocated, and the
+    /// oracle the index is tested against.
+    pub fn getProcedureCandidatesScan(self: *const Database, address: u64, max: u8) CandidateResult {
         var result: CandidateResult = .{ .items = undefined, .count = 0 };
         const cap = @min(max, 3);
 
@@ -189,7 +338,7 @@ pub const Database = struct {
         // and size is known, promote to exact; otherwise high.
         var it = self.procedures.valueIterator();
         while (it.next()) |proc| {
-            if (proc.size > 0 and address >= proc.entry and address < proc.entry + proc.size) {
+            if (proc.size > 0 and address >= proc.entry and address < proc.entry +| proc.size) {
                 if (result.count < cap) {
                     const conf: Confidence = if (address == proc.entry) .exact else .high;
                     result.items[result.count] = .{
@@ -704,120 +853,63 @@ pub const Database = struct {
                 }
             },
             .string_refs => {
-                // Find procedures that reference strings matching pattern.
-                // ARM64 string loads use ADRP (page) + ADD (offset). The xref
-                // tracker records ADRP targets (page-aligned) and ADD targets
-                // (exact address via data_read on the ADD's computed address).
-                //
-                // Strategy: collect exact matching string addresses, then check
-                // xrefs that either hit the exact address OR hit the page when
-                // the following instruction (ADD) resolves to a matching string.
-                // For precision, we use the ADD instruction in the database to
-                // compute the actual referenced address from ADRP+ADD pairs.
                 if (query.pattern) |pattern| {
-                    // Collect all matching string exact addresses
-                    var match_addrs = std.AutoHashMap(u64, []const u8).init(allocator);
-                    defer match_addrs.deinit();
+                    if (query.max_results == 0 or self.xrefs.count() == 0) return results.toOwnedSlice();
+                    if (query.case_insensitive) self.ensureLowercaseCache();
+                    const resolve_pages = self.instructions.count() != 0;
+                    var matches = std.AutoHashMap(u64, []const u8).init(allocator);
+                    defer matches.deinit();
+                    var targets: std.ArrayList(u64) = .empty;
+                    defer targets.deinit(allocator);
 
-                    if (query.case_insensitive) {
-                        self.ensureLowercaseCache();
-                        var str_it = self.strings.iterator();
-                        while (str_it.next()) |entry| {
-                            const str = entry.value_ptr;
-                            if (str.value.len < pattern.len) continue;
-                            if (str.value.len < 4 and pattern.len >= 4) continue;
-                            if (self.strings_lower.?.get(entry.key_ptr.*)) |lower_val| {
-                                if (substringMatchMulti(lower_val, pattern)) {
-                                    match_addrs.put(str.address, str.value) catch {};
-                                }
-                            }
-                        }
-                    } else {
-                        var str_it = self.strings.valueIterator();
-                        while (str_it.next()) |str| {
-                            if (str.value.len < pattern.len) continue;
-                            if (str.value.len < 4 and pattern.len >= 4) continue;
-                            if (substringMatchMulti(str.value, pattern)) {
-                                match_addrs.put(str.address, str.value) catch {};
-                            }
+                    // Search the smaller set of matching targets directly in
+                    // the reverse index. Only a database containing decoded
+                    // instructions can resolve a page reference via ADRP+ADD.
+                    var string_it = self.strings.valueIterator();
+                    while (string_it.next()) |str| {
+                        if (str.value.len < pattern.len) continue;
+                        const value = if (query.case_insensitive)
+                            self.strings_lower.?.get(str.address) orelse continue
+                        else
+                            str.value;
+                        if (!substringMatchMulti(value, pattern)) continue;
+                        try targets.append(allocator, str.address);
+                        if (resolve_pages) {
+                            try matches.put(str.address, str.value);
+                            const page = str.address & ~@as(u64, 0xFFF);
+                            if (page != str.address) try targets.append(allocator, page);
                         }
                     }
 
-                    if (match_addrs.count() > 0) {
-
-                        // Build a set of pages that contain matching strings
-                        var match_pages = std.AutoHashMap(u64, void).init(allocator);
-                        defer match_pages.deinit();
-                        {
-                            var ma_it = match_addrs.keyIterator();
-                            while (ma_it.next()) |addr| {
-                                match_pages.put(addr.* & ~@as(u64, 0xFFF), {}) catch {};
-                            }
-                        }
-
-                        var seen_procs = std.AutoHashMap(u64, void).init(allocator);
-                        defer seen_procs.deinit();
-
-                        // Scan data_read xrefs for ADRP targets on matching pages,
-                        // then verify by checking ADD instruction for exact string address
-                        var xref_it = self.xrefs.refs_from.iterator();
-                        while (xref_it.next()) |entry| {
+                    std.mem.sortUnstable(u64, targets.items, {}, std.sort.asc(u64));
+                    var seen_procs = std.AutoHashMap(u64, void).init(allocator);
+                    defer seen_procs.deinit();
+                    for (targets.items, 0..) |target, i| {
+                        if (results.items.len >= query.max_results) break;
+                        if (i > 0 and targets.items[i - 1] == target) continue;
+                        const direct = if (resolve_pages) matches.get(target) else self.getString(target).?.value;
+                        for (self.xrefs.getRefsTo(target)) |xref| {
                             if (results.items.len >= query.max_results) break;
-                            const from_addr = entry.key_ptr.*;
-                            for (entry.value_ptr.items) |xref| {
-                                if (results.items.len >= query.max_results) break;
-
-                                // Direct exact match (rare but possible)
-                                if (match_addrs.get(xref.to)) |str_val| {
-                                    if (self.getProcedureContaining(from_addr)) |proc| {
-                                        // Skip stub trampolines (12-16 byte entries in __stubs/__auth_stubs)
-                                        if (proc.size > 0 and proc.size <= 16) continue;
-                                        if (!seen_procs.contains(proc.entry)) {
-                                            seen_procs.put(proc.entry, {}) catch {};
-                                            try results.append(.{
-                                                .address = proc.entry,
-                                                .match_text = proc.name orelse "unnamed",
-                                                .result_type = "procedure",
-                                                .context = str_val,
-                                            });
-                                        }
-                                    }
-                                    continue;
-                                }
-
-                                // ADRP page match: verify with ADD instruction
-                                if (xref.xref_type == .data_read and match_pages.contains(xref.to)) {
-                                    // Check the instruction 4 bytes after this one (ADD Xd, Xn, #off)
-                                    if (self.getInstruction(from_addr + 4)) |next_inst| {
-                                        const mn = next_inst.mnemonic;
-                                        if (std.mem.eql(u8, mn, "add") or std.mem.eql(u8, mn, "ADD")) {
-                                            // Parse the immediate from ADD operands to compute exact addr
-                                            // Use getInstructionOperands for valid (non-dangling) operand text
-                                            const add_ops = self.getInstructionOperands(from_addr + 4);
-                                            if (parseAddImmediate(add_ops)) |imm| {
-                                                const exact_addr = xref.to + imm;
-                                                if (match_addrs.get(exact_addr)) |str_val| {
-                                                    if (self.getProcedureContaining(from_addr)) |proc| {
-                                                        // Skip stub trampolines
-                                                        if (proc.size > 0 and proc.size <= 16) continue;
-                                                        if (!seen_procs.contains(proc.entry)) {
-                                                            seen_procs.put(proc.entry, {}) catch {};
-                                                            try results.append(.{
-                                                                .address = proc.entry,
-                                                                .match_text = proc.name orelse "unnamed",
-                                                                .result_type = "procedure",
-                                                                .context = str_val,
-                                                            });
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+                            const context = direct orelse blk: {
+                                if (xref.xref_type != .data_read) continue;
+                                const next = std.math.add(u64, xref.from, 4) catch continue;
+                                const inst = self.getInstruction(next) orelse continue;
+                                if (!std.mem.eql(u8, inst.mnemonic, "add") and !std.mem.eql(u8, inst.mnemonic, "ADD")) continue;
+                                const imm = parseAddImmediate(self.getInstructionOperands(next)) orelse continue;
+                                const address = std.math.add(u64, target, imm) catch continue;
+                                break :blk matches.get(address) orelse continue;
+                            };
+                            const proc = self.getProcedureContaining(xref.from) orelse continue;
+                            if (proc.size > 0 and proc.size <= 16) continue;
+                            if ((try seen_procs.getOrPut(proc.entry)).found_existing) continue;
+                            try results.append(.{
+                                .address = proc.entry,
+                                .match_text = proc.name orelse "unnamed",
+                                .result_type = "procedure",
+                                .context = context,
+                            });
                         }
-                    } // end if (match_addrs.count() > 0)
+                    }
                 }
             },
             .calls => {
@@ -879,7 +971,7 @@ pub const Database = struct {
 /// Expected format: "Xd, Xn, #0xOFF" or "Xd, Xn, #DEC"
 fn parseAddImmediate(operands: []const u8) ?u64 {
     // Find '#' marker for immediate
-    const hash_idx = std.mem.indexOf(u8, operands, "#") orelse return null;
+    const hash_idx = std.mem.find(u8, operands, "#") orelse return null;
     const after_hash = operands[hash_idx + 1 ..];
 
     if (after_hash.len >= 2 and after_hash[0] == '0' and after_hash[1] == 'x') {
@@ -1022,4 +1114,97 @@ test "CFG cache owns immutable graph slices independently of requests" {
 
 test "CFG cache copy cleans up allocation failures" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, cfgCacheOwnershipTest, .{});
+}
+
+test "procedure index lookups match the full scan" {
+    var db = Database.init(std.testing.allocator, std.testing.io);
+    defer db.deinit();
+    var rng = std.Random.DefaultPrng.init(0x20261113);
+    const r = rng.random();
+    var addr: u64 = 0x1000;
+    var n: usize = 0;
+    while (n < 400) : (n += 1) {
+        addr += 4 + r.uintLessThan(u64, 64) * 4;
+        // mostly sized, some unknown-size, a few overlapping (size reaches past later entries)
+        const size: u64 = switch (r.uintLessThan(u8, 10)) {
+            0, 1 => 0,
+            2 => 400,
+            else => 4 + r.uintLessThan(u64, 40) * 4,
+        };
+        try db.addProcedure(.{ .entry = addr, .size = size, .name = null });
+    }
+    var probe: u64 = 0;
+    while (probe < addr + 512) : (probe += 3) {
+        const fast = db.getProcedureCandidates(probe, 3);
+        const slow = db.getProcedureCandidatesScan(probe, 3);
+        try std.testing.expectEqual(slow.count, fast.count);
+        if (fast.count == 0) continue;
+        // Brute-force truth: every sized procedure containing probe.
+        var truth = std.array_list.Managed(u64).init(std.testing.allocator);
+        defer truth.deinit();
+        var it = db.procedures.valueIterator();
+        while (it.next()) |pp| {
+            if (pp.size > 0 and probe >= pp.entry and probe < pp.entry +| pp.size) try truth.append(pp.entry);
+        }
+        std.mem.sort(u64, truth.items, {}, std.sort.desc(u64)); // nearest entry first
+        if (truth.items.len == 0) {
+            // Nearest unsized entry: one candidate, same as the scan.
+            try std.testing.expectEqual(@as(u8, 1), fast.count);
+            try std.testing.expectEqual(slow.items[0].proc.entry, fast.items[0].proc.entry);
+            continue;
+        }
+        // The index returns the (up to 3) NEAREST containing procedures, nearest first. The old
+        // scan returned the first 3 in hash-map order, so the sets agree only when <= 3 contain it.
+        const want = @min(truth.items.len, 3);
+        for (0..want) |k| try std.testing.expectEqual(truth.items[k], fast.items[k].proc.entry);
+        if (truth.items.len <= 3) {
+            var ss = [_]u64{ 0, 0, 0 };
+            for (0..slow.count) |k| ss[k] = slow.items[k].proc.entry;
+            std.mem.sort(u64, ss[0..slow.count], {}, std.sort.desc(u64));
+            try std.testing.expectEqualSlices(u64, truth.items[0..want], ss[0..slow.count]);
+        }
+    }
+    // Adding a procedure after a lookup must invalidate the index.
+    try db.addProcedure(.{ .entry = addr + 1000, .size = 16, .name = null });
+    try std.testing.expectEqual(@as(u64, addr + 1000), db.getProcedureContaining(addr + 1004).?.entry);
+}
+
+test "reverse string search resolves direct and verified page references once per procedure" {
+    const t = std.testing;
+    var db = Database.init(t.allocator, t.io);
+    defer db.deinit();
+    try db.addProcedure(.{ .entry = 0x1000, .size = 64, .name = "direct" });
+    try db.addProcedure(.{ .entry = 0x2000, .size = 64, .name = "page" });
+    try db.addProcedure(.{ .entry = 0x3000, .size = 12, .name = "stub" });
+    try db.addString(.{ .address = 0x4060, .value = "Marker A", .length = 8 });
+    try db.addString(.{ .address = 0x4070, .value = "Marker B", .length = 8 });
+    try db.xrefs.addXref(0x1008, 0x4070, .string_ref);
+    try db.xrefs.addXref(0x1004, 0x4060, .data_read);
+    try db.xrefs.addXref(0x3000, 0x4060, .data_read);
+    try db.xrefs.addXref(0x2000, 0x4000, .data_read);
+    try db.xrefs.finalizeChecked();
+
+    var query = types.SearchQuery{ .query_type = .string_refs, .pattern = "Marker" };
+    const direct = try db.search(t.allocator, query);
+    defer t.allocator.free(direct);
+    try t.expectEqual(@as(usize, 1), direct.len);
+    try t.expectEqualStrings("direct", direct[0].match_text);
+    try t.expectEqualStrings("Marker A", direct[0].context.?);
+
+    const ops = "x0, x0, #0x70";
+    var add = types.Instruction{ .address = 0x2004, .bytes = &.{}, .mnemonic = "add", .operands = "", .operands_len = ops.len, .size = 4 };
+    @memcpy(add.operands_buf[0..ops.len], ops);
+    try db.addInstruction(add);
+    query.pattern = "marker";
+    query.case_insensitive = true;
+    const both = try db.search(t.allocator, query);
+    defer t.allocator.free(both);
+    try t.expectEqual(@as(usize, 2), both.len);
+    try t.expectEqualStrings("page", both[0].match_text);
+    try t.expectEqualStrings("Marker B", both[0].context.?);
+    try t.expectEqualStrings("direct", both[1].match_text);
+    query.max_results = 1;
+    const bounded = try db.search(t.allocator, query);
+    defer t.allocator.free(bounded);
+    try t.expectEqual(@as(usize, 1), bounded.len);
 }

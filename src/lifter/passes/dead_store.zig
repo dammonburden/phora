@@ -75,12 +75,12 @@ fn readsWithRegisterAliases(func: *const types.IRFunction, stmt: types.IRStateme
         var buf: [8]u8 = undefined;
         if (family <= 30) {
             for ([_]u8{ 'w', 'x' }) |prefix| {
-                const view = std.fmt.bufPrint(&buf, "{c}{d}", .{ prefix, family }) catch continue;
+                const view = std.mem.print(&buf, "{c}{d}", .{ prefix, family }) catch continue;
                 if (util.stmtReads(stmt, view)) return true;
             }
         } else if (family >= 40 and family <= 47) {
             for ([_][]const u8{ "", "d", "w", "b" }) |suffix| {
-                const view = std.fmt.bufPrint(&buf, "r{d}{s}", .{ family - 32, suffix }) catch continue;
+                const view = std.mem.print(&buf, "r{d}{s}", .{ family - 32, suffix }) catch continue;
                 if (util.stmtReads(stmt, view)) return true;
             }
         }

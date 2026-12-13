@@ -18,41 +18,32 @@ pub fn detectStrings(
     var results = std.array_list.Managed(types.String).init(allocator);
     errdefer results.deinit();
 
-    var i: usize = 0;
-    while (i < data.len) {
-        // Find start of a printable run
-        const run_start = i;
-        var run_len: usize = 0;
-
-        while (i < data.len and isPrintableAscii(data[i])) {
-            run_len += 1;
-            i += 1;
-        }
-
-        // Check termination and minimum length
-        const terminated = if (i >= data.len)
-            false
-        else if (relaxed)
-            !isPrintableAscii(data[i])
-        else
-            data[i] == 0;
-
-        if (run_len >= min_length and terminated) {
-            try results.append(.{
-                .address = base_address + run_start,
-                .value = data[run_start .. run_start + run_len],
-                .length = @intCast(run_len),
-            });
-            if (!relaxed) i += 1; // skip null terminator in strict mode
-        } else {
-            // Not a valid string, advance past whatever we consumed
-            if (run_len == 0) {
-                i += 1;
-            }
-        }
-    }
-
+    try appendStrings(&results, data, base_address, min_length, relaxed);
     return results;
+}
+
+// Emit directly into the document list. A section boundary never counts
+// as a terminator, and a run cannot span two independently mapped sections.
+fn appendStrings(
+    results: *std.array_list.Managed(types.String),
+    data: []const u8,
+    base_address: u64,
+    min_length: u32,
+    relaxed: bool,
+) !void {
+    var start: usize = 0;
+    for (data, 0..) |byte, end| {
+        if (isPrintableAscii(byte)) continue;
+        const length = end - start;
+        if (length >= min_length and (relaxed or byte == 0)) {
+            try results.append(.{
+                .address = base_address + start,
+                .value = data[start..end],
+                .length = @intCast(length),
+            });
+        }
+        start = end + 1;
+    }
 }
 
 /// Scan all data sections in a document's segments for strings.
@@ -76,25 +67,16 @@ pub fn detectAllStrings(
         const min_len: u32 = 4;
 
         for (segment.sections) |section| {
-            const section_end = section.file_offset + section.length;
-            if (section_end > doc.data.len) continue;
             if (section.file_offset >= doc.data.len) continue;
+            if (section.length > doc.data.len - section.file_offset) continue;
+            const section_end = section.file_offset + section.length;
 
             // Skip code and non-data sections entirely
             if (isCodeSection(section.name) or isNonDataSection(section.name)) continue;
 
             const section_data = doc.data[section.file_offset..section_end];
 
-            const relaxed = isKnownStringSection(section.name);
-            var section_strings = try detectStrings(
-                allocator,
-                section_data,
-                section.start,
-                min_len,
-                relaxed,
-            );
-            defer section_strings.deinit();
-            try results.appendSlice(section_strings.items);
+            try appendStrings(&results, section_data, section.start, min_len, isKnownStringSection(section.name));
         }
 
         // No gap scanning — Mach-O header/load command strings are metadata,
@@ -352,13 +334,14 @@ fn v8Detect(doc: *const types.Document) bool {
         }
     }
     // Look for any "v8_context_snapshot.bin" or "V8_*" string ref.
+    if (!has_section) return false;
     for (doc.strings.items) |s| {
-        if (std.mem.indexOf(u8, s.value, "v8_context_snapshot.bin") != null) {
+        if (std.mem.find(u8, s.value, "v8_context_snapshot.bin") != null) {
             has_string = true;
             break;
         }
-        if (std.mem.indexOf(u8, s.value, "V8_NATIVES_BLOB") != null or
-            std.mem.indexOf(u8, s.value, "v8_snapshot_blob") != null)
+        if (std.mem.find(u8, s.value, "V8_NATIVES_BLOB") != null or
+            std.mem.find(u8, s.value, "v8_snapshot_blob") != null)
         {
             has_string = true;
             break;
@@ -412,7 +395,7 @@ fn asarHasPathString(doc: *const types.Document) bool {
 
 fn isLikelyAsarPathString(value: []const u8) bool {
     var start: usize = 0;
-    while (std.mem.indexOf(u8, value[start..], ".asar")) |rel| {
+    while (std.mem.find(u8, value[start..], ".asar")) |rel| {
         const dot = start + rel;
         const after = dot + ".asar".len;
         defer start = dot + 1;
@@ -470,7 +453,7 @@ fn asarSectionHasPlausibleManifest(segment_name: []const u8, section_name: []con
     const scan_len = @min(data.len, 512 * 1024);
     var start: usize = 0;
     while (start < scan_len) {
-        const rel = std.mem.indexOf(u8, data[start..scan_len], asar_manifest_marker) orelse break;
+        const rel = std.mem.find(u8, data[start..scan_len], asar_manifest_marker) orelse break;
         const marker = start + rel;
         if (asarManifestMarkerHasArchiveContext(segment_name, section_name, data, marker)) return true;
         start = marker + 1;
@@ -490,13 +473,13 @@ fn asarManifestMarkerHasArchiveContext(
     if (context_end <= marker + asar_manifest_marker.len) return false;
 
     const after_files = data[marker + asar_manifest_marker.len .. context_end];
-    const has_file_entry = std.mem.indexOf(u8, after_files, "\":{") != null;
+    const has_file_entry = std.mem.find(u8, after_files, "\":{") != null;
     const has_archive_metadata =
-        std.mem.indexOf(u8, after_files, "\"size\":") != null or
-        std.mem.indexOf(u8, after_files, "\"offset\":") != null or
-        std.mem.indexOf(u8, after_files, "\"unpacked\":") != null or
-        std.mem.indexOf(u8, after_files, "\"executable\":") != null or
-        std.mem.indexOf(u8, after_files, "\"integrity\":") != null;
+        std.mem.find(u8, after_files, "\"size\":") != null or
+        std.mem.find(u8, after_files, "\"offset\":") != null or
+        std.mem.find(u8, after_files, "\"unpacked\":") != null or
+        std.mem.find(u8, after_files, "\"executable\":") != null or
+        std.mem.find(u8, after_files, "\"integrity\":") != null;
 
     if (!has_file_entry or !has_archive_metadata) return false;
     if (asarHasPicklePrefix(data, object_start, json_end - object_start)) return true;
@@ -668,11 +651,12 @@ fn j2objcDetect(doc: *const types.Document) bool {
             if (j2objcIsPackedSegment(sec.name)) has_section = true;
         }
     }
+    if (!has_section) return false;
     for (doc.strings.items) |s| {
-        if (std.mem.indexOf(u8, s.value, "Lcom/google/") != null or
-            std.mem.indexOf(u8, s.value, "Ljava/lang/") != null or
-            std.mem.indexOf(u8, s.value, "JreEnsureInitialized") != null or
-            std.mem.indexOf(u8, s.value, "j2objc") != null)
+        if (std.mem.find(u8, s.value, "Lcom/google/") != null or
+            std.mem.find(u8, s.value, "Ljava/lang/") != null or
+            std.mem.find(u8, s.value, "JreEnsureInitialized") != null or
+            std.mem.find(u8, s.value, "j2objc") != null)
         {
             has_string = true;
             break;
@@ -705,8 +689,8 @@ const upb_adapter = RuntimeAdapter{
 };
 
 fn upbIsPackedSegment(name: []const u8) bool {
-    return std.mem.indexOf(u8, name, "upb") != null or
-        std.mem.indexOf(u8, name, "__la_upb") != null;
+    return std.mem.find(u8, name, "upb") != null or
+        std.mem.find(u8, name, "__la_upb") != null;
 }
 
 fn upbDetect(doc: *const types.Document) bool {
@@ -721,13 +705,14 @@ fn upbDetect(doc: *const types.Document) bool {
     // Proto-pattern: dot-separated lowercase namespaces with a versioned
     // CamelCase tail like `google.protobuf.FileDescriptorProto` or
     // `google.ai.generativelanguage.v1beta.GenerativeModel`.
+    if (!has_section) return false;
     for (doc.strings.items) |s| {
         if (s.length < 12) continue;
-        if (std.mem.indexOf(u8, s.value, "google.protobuf.") != null or
-            std.mem.indexOf(u8, s.value, "google.ai.") != null or
-            std.mem.indexOf(u8, s.value, ".pb.bin") != null or
-            std.mem.indexOf(u8, s.value, "upb_MiniTable") != null or
-            std.mem.indexOf(u8, s.value, "upb_Message") != null)
+        if (std.mem.find(u8, s.value, "google.protobuf.") != null or
+            std.mem.find(u8, s.value, "google.ai.") != null or
+            std.mem.find(u8, s.value, ".pb.bin") != null or
+            std.mem.find(u8, s.value, "upb_MiniTable") != null or
+            std.mem.find(u8, s.value, "upb_Message") != null)
         {
             has_proto_string = true;
             break;
@@ -775,30 +760,32 @@ fn cpythonDetect(doc: *const types.Document) bool {
     var seen_py_verify = false;
 
     for (doc.imports.items) |imp| {
-        if (!seen_py_init and (std.mem.indexOf(u8, imp.name, "Py_Initialize") != null)) {
+        if (!seen_py_init and (std.mem.find(u8, imp.name, "Py_Initialize") != null)) {
             seen_py_init = true;
             import_hits += 1;
         }
-        if (!seen_pyimport and (std.mem.indexOf(u8, imp.name, "_PyImport_") != null or
-            std.mem.indexOf(u8, imp.name, "PyImport_") != null))
+        if (!seen_pyimport and (std.mem.find(u8, imp.name, "_PyImport_") != null or
+            std.mem.find(u8, imp.name, "PyImport_") != null))
         {
             seen_pyimport = true;
             import_hits += 1;
         }
-        if (!seen_py_verify and (std.mem.indexOf(u8, imp.name, "Py_VerifyVersion") != null or
-            std.mem.indexOf(u8, imp.name, "Py_GetVersion") != null))
+        if (!seen_py_verify and (std.mem.find(u8, imp.name, "Py_VerifyVersion") != null or
+            std.mem.find(u8, imp.name, "Py_GetVersion") != null))
         {
             seen_py_verify = true;
             import_hits += 1;
         }
     }
+    if (import_hits == 0) return false;
+    if (import_hits >= 2) return true;
     for (doc.strings.items) |s| {
         if (s.length < 8) continue;
-        if (!seen_python_ver and std.mem.indexOf(u8, s.value, "python3.") != null) {
+        if (!seen_python_ver and std.mem.find(u8, s.value, "python3.") != null) {
             seen_python_ver = true;
             string_hits += 1;
         }
-        if (!seen_py_init and std.mem.indexOf(u8, s.value, "Py_Initialize") != null) {
+        if (!seen_py_init and std.mem.find(u8, s.value, "Py_Initialize") != null) {
             seen_py_init = true;
             string_hits += 1;
         }
@@ -842,13 +829,14 @@ fn ggmlDetect(doc: *const types.Document) bool {
     }
     var hits: u32 = 0;
     if (has_section) hits += 1;
+    if (!has_section) return false;
     for (doc.strings.items) |s| {
         if (s.length < 4) continue;
-        if (std.mem.indexOf(u8, s.value, "gguf_v") != null or
-            std.mem.indexOf(u8, s.value, "GGUF") != null or
-            std.mem.indexOf(u8, s.value, "llama.cpp") != null or
-            std.mem.indexOf(u8, s.value, "ggml_") != null or
-            std.mem.indexOf(u8, s.value, "llama_model") != null)
+        if (std.mem.find(u8, s.value, "gguf_v") != null or
+            std.mem.find(u8, s.value, "GGUF") != null or
+            std.mem.find(u8, s.value, "llama.cpp") != null or
+            std.mem.find(u8, s.value, "ggml_") != null or
+            std.mem.find(u8, s.value, "llama_model") != null)
         {
             has_string = true;
             hits += 1;
@@ -872,13 +860,21 @@ pub fn hasPackedSegment(doc: *const types.Document) bool {
     return false;
 }
 
-/// Detect the runtime present in this document, if any. Returns the first
-/// matching adapter's name (e.g. "bun"), or null if no adapter detects.
-pub fn detectRuntime(doc: *const types.Document) ?[]const u8 {
-    for (ADAPTERS) |adapter| {
-        if (adapter.detect(doc)) return adapter.name;
+/// Compute detector results once after loading. Unpublished documents can
+/// still be queried without writing through a shared pointer.
+pub fn runtimeMatches(doc: *const types.Document) u16 {
+    if (doc.runtime_matches) |bits| return bits;
+    comptime std.debug.assert(ADAPTERS.len <= @bitSizeOf(u16));
+    var bits: u16 = 0;
+    for (ADAPTERS, 0..) |adapter, i| {
+        if (adapter.detect(doc)) bits |= @as(u16, 1) << @intCast(i);
     }
-    return null;
+    return bits;
+}
+
+pub fn detectRuntime(doc: *const types.Document) ?[]const u8 {
+    const matches = runtimeMatches(doc);
+    return if (matches == 0) null else ADAPTERS[@ctz(matches)].name;
 }
 
 /// v7.14.0 B2: derive the bundle root from a binary path, used for
@@ -900,14 +896,14 @@ pub fn deriveBundleRoot(path: []const u8) ?[]const u8 {
 
     // Look for "/Contents/MacOS/" anywhere in the path; take the substring
     // ending just before "/Contents/...".
-    if (std.mem.indexOf(u8, path, "/Contents/MacOS/")) |idx| {
+    if (std.mem.find(u8, path, "/Contents/MacOS/")) |idx| {
         return path[0..idx];
     }
-    if (std.mem.indexOf(u8, path, "/Contents/Frameworks/")) |idx| {
+    if (std.mem.find(u8, path, "/Contents/Frameworks/")) |idx| {
         return path[0..idx];
     }
     // Fallback: parent directory.
-    if (std.mem.lastIndexOfScalar(u8, path, '/')) |slash| {
+    if (std.mem.findScalarLast(u8, path, '/')) |slash| {
         if (slash == 0) return path[0..1]; // root
         return path[0..slash];
     }
@@ -925,7 +921,7 @@ pub fn resolveNextTarget(
     if (template.len == 0) return null;
     const bundle = deriveBundleRoot(path);
     // If template doesn't contain {bundle}, just dupe.
-    if (std.mem.indexOf(u8, template, "{bundle}") == null) {
+    if (std.mem.find(u8, template, "{bundle}") == null) {
         return allocator.dupe(u8, template) catch null;
     }
     // If template needs {bundle} but we don't have one, leave the literal so
@@ -933,7 +929,7 @@ pub fn resolveNextTarget(
     const replacement: []const u8 = bundle orelse "{bundle}";
     var out = std.array_list.Managed(u8).init(allocator);
     var rest: []const u8 = template;
-    while (std.mem.indexOf(u8, rest, "{bundle}")) |pos| {
+    while (std.mem.find(u8, rest, "{bundle}")) |pos| {
         out.appendSlice(rest[0..pos]) catch return null;
         out.appendSlice(replacement) catch return null;
         rest = rest[pos + "{bundle}".len ..];
@@ -1138,6 +1134,19 @@ fn isKnownStringSection(name: []const u8) bool {
 // ============================================================================
 // Tests
 // ============================================================================
+
+test "successive sections retain independent addresses and termination rules" {
+    const t = std.testing;
+    var results = std.array_list.Managed(types.String).init(t.allocator);
+    defer results.deinit();
+    try appendStrings(&results, "lost\x01good\x00tail", 0x1000, 4, false);
+    try appendStrings(&results, "\x00\x01\x80a\tb\n\x7fmore", 0x2000, 4, true);
+    try t.expectEqual(@as(usize, 2), results.items.len);
+    try t.expectEqualStrings("good", results.items[0].value);
+    try t.expectEqual(@as(u64, 0x1005), results.items[0].address);
+    try t.expectEqualStrings("a\tb\n", results.items[1].value);
+    try t.expectEqual(@as(u64, 0x2003), results.items[1].address);
+}
 
 test "detect simple strings (strict)" {
     const allocator = std.testing.allocator;
@@ -1380,11 +1389,11 @@ test "searchPackedSegments finds substring inside __BUN with bounded excerpt" {
     try std.testing.expect(hit.address >= 0x100000000);
     try std.testing.expect(hit.address < 0x100000000 + data.len);
     // Excerpt must contain the pattern.
-    try std.testing.expect(std.mem.indexOf(u8, hit.excerpt, "bypassPermissions") != null);
+    try std.testing.expect(std.mem.find(u8, hit.excerpt, "bypassPermissions") != null);
     // Excerpt must NOT exceed pattern.len + 2*radius (default radius=50).
     try std.testing.expect(hit.excerpt.len <= "bypassPermissions".len + 2 * 50);
     // Excerpt must NOT contain a null byte (the printable-run clamp must hold).
-    try std.testing.expect(std.mem.indexOfScalar(u8, hit.excerpt, 0) == null);
+    try std.testing.expect(std.mem.findScalar(u8, hit.excerpt, 0) == null);
 }
 
 test "searchPackedSegments returns empty when no packed segment exists" {

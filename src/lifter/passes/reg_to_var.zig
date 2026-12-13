@@ -156,7 +156,7 @@ pub fn run(allocator: std.mem.Allocator, func: *types.IRFunction) !void {
     defer rename.deinit();
 
     for (order.items, 0..) |old_name, k| {
-        const new_name = try std.fmt.allocPrint(allocator, "local_{d}", .{k});
+        const new_name = try allocator.print("local_{d}", .{k});
         try rename.put(old_name, new_name);
     }
 

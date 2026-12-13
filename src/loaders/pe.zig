@@ -296,7 +296,7 @@ pub fn parse(allocator: std.mem.Allocator, doc_id: u64, path: []const u8, data: 
     const coff = readStruct(CoffHeader, data, coff_offset);
 
     var result = ParseResult.init(allocator);
-    errdefer result.deinit();
+    defer result.deinit();
 
     result.arch = machineToArch(coff.machine) orelse return PeError.UnsupportedMachine;
 
@@ -355,44 +355,42 @@ pub fn parse(allocator: std.mem.Allocator, doc_id: u64, path: []const u8, data: 
 
     // Build the Document
     var doc = Document.init(allocator, doc_id, path, data);
+    errdefer doc.deinit();
     doc.format = .pe;
     doc.arch = result.arch;
     doc.entry_point = result.image_base + result.entry_point_rva;
 
-    // Convert sections to segments (PE sections map to Phora segments)
-    var segments = std.array_list.Managed(Segment).init(allocator);
-    errdefer segments.deinit();
-
-    for (result.sections.items) |sect| {
-        // Each PE section becomes a segment with a single section inside
-        var inner_sections = std.array_list.Managed(Section).init(allocator);
-        errdefer inner_sections.deinit();
-
-        inner_sections.append(.{
+    // Each PE section owns one segment and one nested section array. Keep
+    // track of the initialized prefix for partial construction failures.
+    doc.segments = try allocator.alloc(Segment, result.sections.items.len);
+    var initialized: usize = 0;
+    errdefer {
+        for (doc.segments[0..initialized]) |seg| allocator.free(seg.sections);
+        allocator.free(doc.segments);
+    }
+    for (result.sections.items, doc.segments) |sect, *segment| {
+        const inner = try allocator.alloc(Section, 1);
+        inner[0] = .{
             .name = sect.name,
             .start = result.image_base + sect.virtual_address,
             .length = sect.virtual_size,
             .file_offset = sect.raw_data_offset,
             .is_code = (sect.characteristics & IMAGE_SCN_MEM_EXECUTE) != 0,
-        }) catch return PeError.OutOfMemory;
+        };
 
-        segments.append(.{
+        segment.* = .{
             .name = sect.name,
             .start = result.image_base + sect.virtual_address,
             .length = sect.virtual_size,
-            .sections = inner_sections.toOwnedSlice() catch return PeError.OutOfMemory,
+            .sections = inner,
             .permissions = characteristicsToPermissions(sect.characteristics),
             .file_offset = sect.raw_data_offset,
             .file_size = sect.raw_data_size,
-        }) catch return PeError.OutOfMemory;
+        };
+        initialized += 1;
     }
 
-    doc.segments = segments.toOwnedSlice() catch return PeError.OutOfMemory;
-
-    // Copy imports
-    for (result.imports.items) |imp| {
-        doc.imports.append(imp) catch return PeError.OutOfMemory;
-    }
+    std.mem.swap(@TypeOf(doc.imports), &doc.imports, &result.imports);
 
     // Create procedure stubs from exports
     for (result.exports.items) |exp| {
@@ -402,11 +400,6 @@ pub fn parse(allocator: std.mem.Allocator, doc_id: u64, path: []const u8, data: 
             .name = exp.name,
         }) catch return PeError.OutOfMemory;
     }
-
-    // Free intermediate result arrays
-    result.sections.deinit();
-    result.imports.deinit();
-    result.exports.deinit();
 
     return doc;
 }
@@ -727,11 +720,8 @@ test "parse rejects non-MZ magic" {
     try std.testing.expectError(PeError.InvalidMagic, err);
 }
 
-test "parse minimal PE64 header" {
+fn minimalFixture() [512]u8 {
     // Build a minimal valid PE64 binary in memory
-    const allocator = std.testing.allocator;
-    _ = allocator;
-
     var pe_data: [512]u8 = undefined;
     @memset(&pe_data, 0);
 
@@ -768,7 +758,11 @@ test "parse minimal PE64 header" {
     std.mem.writeInt(u32, pe_data[sect_off + 16 ..][0..4], 0x200, .little); // size_of_raw_data
     std.mem.writeInt(u32, pe_data[sect_off + 20 ..][0..4], 0x200, .little); // pointer_to_raw_data
     std.mem.writeInt(u32, pe_data[sect_off + 36 ..][0..4], IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_CNT_CODE, .little);
+    return pe_data;
+}
 
+test "parse minimal PE64 header" {
+    const pe_data = minimalFixture();
     var doc = try parse(std.testing.allocator, 1, "/test.exe", &pe_data, .{});
     defer {
         for (doc.segments) |seg| {
@@ -786,4 +780,22 @@ test "parse minimal PE64 header" {
     try std.testing.expect(doc.segments[0].permissions.read);
     try std.testing.expect(doc.segments[0].permissions.execute);
     try std.testing.expect(!doc.segments[0].permissions.write);
+}
+
+fn checkLoaderOwnership(a: std.mem.Allocator) !void {
+    var bytes = minimalFixture();
+    std.mem.writeInt(u16, bytes[70..72], 2, .little);
+    const second = 88 + @sizeOf(OptionalHeader64) + 2 * @sizeOf(DataDirectory) + @sizeOf(SectionHeader);
+    @memcpy(bytes[second..][0..5], ".data");
+    var doc = try parse(a, 1, "ownership", &bytes, .{});
+    defer {
+        for (doc.segments) |seg| a.free(seg.sections);
+        a.free(doc.segments);
+        doc.deinit();
+    }
+    try std.testing.expectEqualStrings(".data", doc.segments[1].sections[0].name);
+}
+
+test "PE parser releases partially constructed sections on failed allocations" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkLoaderOwnership, .{});
 }

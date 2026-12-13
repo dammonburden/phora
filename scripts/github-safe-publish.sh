@@ -11,25 +11,28 @@ PUSH=0
 CONFIRM_PRIVATE=0
 CONFIRM_PUBLIC=0
 BUILD_TMP=""
-ZIG_TEST_FAILED=0
 REQUIRE_TESTS=0
 ZIG="${ZIG:-zig}"
+AUDIT="$SCRIPT_DIR/github-safe-audit.sh"
 
 usage() {
   cat <<'EOF'
 Usage: scripts/github-safe-publish.sh [options]
 
 Options:
-  --export-dir PATH          Create the sanitized Git repo at PATH.
-  --remote URL               Use this Git remote as origin when pushing.
+  --export-dir PATH          Create the source snapshot at an empty PATH.
+  --remote URL               Destination for an initial export.
   --branch NAME              Initial branch name. Default: main.
-  --push                     Push to origin after all checks pass.
+  --push                     Create a new remote branch after all checks pass.
   --require-tests            Fail the export if tests fail or Zig is unavailable.
   --confirm-private-repo     Required with --push to a private repo.
   --confirm-public-repo      Required with --push to a public repo.
   -h, --help                 Show this help.
 
-Default mode creates a sanitized source-only export and does not push.
+Local export requires Bash and Python 3, with no Git operations. When Zig is
+available, build and test the snapshot with temporary outputs. Only --push
+initializes Git, commits, or contacts a remote. It always requires tests.
+Use an audited local export for updates to an existing branch.
 
 Environment:
   ZIG                         Zig executable. Default: zig.
@@ -130,6 +133,7 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --export-dir)
       [ "$#" -ge 2 ] || die "--export-dir requires a path"
+      [ -n "$2" ] || die "--export-dir cannot be empty"
       EXPORT_DIR="$2"
       shift 2
       ;;
@@ -172,7 +176,18 @@ done
 [ -n "$BRANCH" ] || die "--branch cannot be empty"
 
 if [ "$PUSH" -eq 1 ]; then
+  REQUIRE_TESTS=1
   [ -n "$REMOTE" ] || die "--push requires --remote"
+  case "$REMOTE" in
+    -*) die "invalid remote" ;;
+    [Hh][Tt][Tt][Pp]://*|[Hh][Tt][Tt][Pp][Ss]://*)
+      case "$REMOTE" in
+        *@*|*\?*|*\#*) die "use a plain HTTP remote URL with a Git credential helper" ;;
+      esac
+      ;;
+    /*|*:*) ;; # Absolute path, URL or SSH remote.
+    *) REMOTE="$PWD/$REMOTE" ;;
+  esac
   if [ "$CONFIRM_PRIVATE" -eq 1 ] && [ "$CONFIRM_PUBLIC" -eq 1 ]; then
     die "--push requires exactly one visibility confirmation flag"
   fi
@@ -181,143 +196,121 @@ if [ "$PUSH" -eq 1 ]; then
   fi
 fi
 
-[ -x "$SCRIPT_DIR/github-safe-audit.sh" ] || die "missing executable audit script: $SCRIPT_DIR/github-safe-audit.sh"
+[ ! -L "$AUDIT" ] && [ -x "$AUDIT" ] || die "missing or symlinked audit script: $AUDIT"
 [ -f "$ROOT/build.zig" ] || die "must be run from the Phora source tree"
 
+TEMP_PARENT="$(cd "${TMPDIR:-/tmp}" && pwd -P)"
+if is_inside_source_tree "$TEMP_PARENT"; then
+  die "temporary directory must be outside the Phora source tree"
+fi
 if [ -z "$EXPORT_DIR" ]; then
-  EXPORT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/phora-github-export.XXXXXX")"
+  EXPORT_DIR="$(mktemp -d "$TEMP_PARENT/phora-github-export.XXXXXX")"
 else
+  case "$EXPORT_DIR" in
+    /*) ;;
+    *) EXPORT_DIR="$PWD/$EXPORT_DIR" ;;
+  esac
+  while [ "$EXPORT_DIR" != / ] && [ "${EXPORT_DIR%/}" != "$EXPORT_DIR" ]; do
+    EXPORT_DIR="${EXPORT_DIR%/}"
+  done
+  [ ! -L "$EXPORT_DIR" ] || die "export directory cannot be a symlink: $EXPORT_DIR"
   resolved_export_parent="$(resolve_existing_parent "$EXPORT_DIR")"
   if is_inside_source_tree "$resolved_export_parent"; then
     die "--export-dir must be outside the Phora source tree: $EXPORT_DIR"
   fi
-
-  if [ -e "$EXPORT_DIR" ]; then
-    [ -d "$EXPORT_DIR" ] || die "export path exists and is not a directory: $EXPORT_DIR"
-    resolved_export_dir="$(cd "$EXPORT_DIR" && pwd -P)"
-    if is_inside_source_tree "$resolved_export_dir"; then
-      die "--export-dir must be outside the Phora source tree: $EXPORT_DIR"
-    fi
-    if [ -n "$(find "$EXPORT_DIR" -mindepth 1 -maxdepth 1 -print -quit)" ]; then
-      die "export directory must be empty: $EXPORT_DIR"
-    fi
-  else
-    mkdir -p "$EXPORT_DIR"
-  fi
+  mkdir -p "$EXPORT_DIR"
 fi
 EXPORT_DIR="$(cd "$EXPORT_DIR" && pwd -P)"
 if is_inside_source_tree "$EXPORT_DIR"; then
   die "--export-dir must be outside the Phora source tree: $EXPORT_DIR"
 fi
-
-copy_file() {
-  local rel="$1"
-  local src="$ROOT/$rel"
-  local dst="$EXPORT_DIR/$rel"
-
-  [ -f "$src" ] || die "allowlisted file is missing: $rel"
-  mkdir -p "$(dirname "$dst")"
-  cp "$src" "$dst"
-}
+case "$TEMP_PARENT" in
+  "$EXPORT_DIR"|"$EXPORT_DIR"/*) die "temporary directory must be outside the export tree" ;;
+esac
 
 note "Creating sanitized source export at: $EXPORT_DIR"
+snapshot="$("$AUDIT" "$ROOT" --copy-to "$EXPORT_DIR")"
+note "$snapshot"
 
-while IFS= read -r -d '' src_file; do
-  rel="${src_file#"$ROOT"/}"
-  copy_file "$rel"
-done < <(find "$ROOT/src" -type f -name '*.zig' -print0)
+audit_snapshot() {
+  local actual
+  actual="$("$AUDIT" "$1")"
+  [ "$actual" = "$snapshot" ] || die "snapshot content changed: $1"
+}
 
-for rel in \
-  build.zig \
-  .gitignore \
-  .gitattributes \
-  LICENSE \
-  README.md \
-  SECURITY.md \
-  .mcp.example.json \
-  benchmarks/cases.json \
-  scripts/bench-phora.py \
-  scripts/github-safe-audit.sh \
-  scripts/github-safe-publish.sh \
-  scripts/test-github-safe-publish.sh
-do
-  copy_file "$rel"
-done
-
-chmod +x "$EXPORT_DIR/scripts/bench-phora.py" "$EXPORT_DIR/scripts/github-safe-audit.sh" "$EXPORT_DIR/scripts/github-safe-publish.sh" "$EXPORT_DIR/scripts/test-github-safe-publish.sh"
-
-"$SCRIPT_DIR/github-safe-audit.sh" "$EXPORT_DIR"
-
-git -C "$EXPORT_DIR" init -b "$BRANCH" >/dev/null
-
-if ! git -C "$EXPORT_DIR" config user.name >/dev/null; then
-  git -C "$EXPORT_DIR" config user.name "Phora Safe Publish"
-fi
-if ! git -C "$EXPORT_DIR" config user.email >/dev/null; then
-  git -C "$EXPORT_DIR" config user.email "phora-safe-publish@example.invalid"
-fi
-
+# Never run the working tree's checks in place of the ones just exported.
+(cd "$EXPORT_DIR" && sh scripts/check-native-src.sh src)
 if command -v "$ZIG" >/dev/null 2>&1; then
-  note "Running zig build test in sanitized export..."
+  case "$ZIG" in
+    /*) ;;
+    */*) ZIG="$PWD/$ZIG" ;;
+  esac
+  note "Running zig build test install in sanitized export..."
   EXPORT_ZIG_CACHE="$(resolve_global_cache)"
   note "Zig global cache: $EXPORT_ZIG_CACHE"
-  BUILD_TMP="$(mktemp -d "${TMPDIR:-/tmp}/phora-zig-build.XXXXXX")"
+  BUILD_TMP="$(mktemp -d "$TEMP_PARENT/phora-zig-build.XXXXXX")"
   mkdir -p "$BUILD_TMP/cache" "$BUILD_TMP/prefix"
-  set +e
+  build_status=0
   (
-    cd "$EXPORT_DIR"
-    ZIG_GLOBAL_CACHE_DIR="$EXPORT_ZIG_CACHE" "$ZIG" build test \
-      --cache-dir "$BUILD_TMP/cache" \
-      --prefix "$BUILD_TMP/prefix"
-  )
-  zig_status=$?
-  set -e
-  if [ "$zig_status" -ne 0 ]; then
-    ZIG_TEST_FAILED=1
+    cd "$EXPORT_DIR" &&
+    ZIG_GLOBAL_CACHE_DIR="$EXPORT_ZIG_CACHE" ZIG_LOCAL_CACHE_DIR="$BUILD_TMP/cache" \
+      "$ZIG" build test install --cache-dir "$BUILD_TMP/cache" --prefix "$BUILD_TMP/prefix"
+  ) || build_status=$?
+  # std.testing.tmpDir uses .zig-cache/tmp under the current directory
+  # independently of --cache-dir. Only remove its two empty parents.
+  test_cache="$EXPORT_DIR/.zig-cache"
+  if [ ! -L "$test_cache" ] && [ ! -L "$test_cache/tmp" ] && [ -d "$test_cache/tmp" ]; then
+    rmdir "$test_cache/tmp" "$test_cache" || die "unexpected test artifacts in .zig-cache"
+  fi
+  if [ "$build_status" -ne 0 ]; then
     if [ "$REQUIRE_TESTS" -eq 1 ]; then
-      die "zig build test failed in the sanitized export"
+      die "zig build test install failed in the sanitized export"
     fi
-    note "zig build test failed in the sanitized export; dry-run export will still be created, but push is blocked."
+    note "WARNING: build or tests failed. This local snapshot is unverified."
   fi
+elif [ "$REQUIRE_TESTS" -eq 1 ]; then
+  die "Zig is unavailable: $ZIG"
 else
-  if [ "$REQUIRE_TESTS" -eq 1 ]; then
-    die "Zig is unavailable: $ZIG"
-  fi
-  note "Skipping zig build test: zig is not available on PATH."
+  note "Skipping build and tests: Zig is unavailable. This local snapshot is unverified."
 fi
 
-"$EXPORT_DIR/scripts/github-safe-audit.sh" "$EXPORT_DIR"
-
-git -C "$EXPORT_DIR" add -A
-"$EXPORT_DIR/scripts/github-safe-audit.sh" "$EXPORT_DIR"
-git -C "$EXPORT_DIR" commit -m "Initial Phora source export" >/dev/null
-
-note ""
+audit_snapshot "$EXPORT_DIR"
 note "Publish candidate files:"
-git -C "$EXPORT_DIR" ls-files
-
-note ""
+(cd "$EXPORT_DIR" && find . -type f | LC_ALL=C sort)
 note "Export directory:"
 note "$EXPORT_DIR"
 du -sh "$EXPORT_DIR"
 
-if [ "$PUSH" -eq 1 ]; then
-  if [ "$ZIG_TEST_FAILED" -ne 0 ]; then
-    die "not pushing because zig build test failed in the sanitized export"
-  fi
-  "$EXPORT_DIR/scripts/github-safe-audit.sh" "$EXPORT_DIR"
-  git -C "$EXPORT_DIR" remote add origin "$REMOTE"
-  if [ "$CONFIRM_PUBLIC" -eq 1 ]; then
-    note "Pushing branch '$BRANCH' to public remote..."
-  else
-    note "Pushing branch '$BRANCH' to private remote..."
-  fi
-  git -C "$EXPORT_DIR" push -u origin "$BRANCH"
-else
+if [ "$PUSH" -eq 0 ]; then
   if [ -n "$REMOTE" ]; then
-    note ""
-    note "Remote was provided but not added because --push was not provided."
+    note "Remote was ignored because --push was not provided."
   fi
-  note ""
-  note "No push performed. To push later, rerun with --remote URL --push and one visibility confirmation flag."
+  note "No Git operations performed. Publishing requires --push, --remote URL and a visibility confirmation."
+  exit 0
 fi
+
+# Only the explicitly confirmed publishing branch touches Git. Isolate it from
+# inherited worktree/index settings and audit the staged bytes before commit.
+unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+git check-ref-format "refs/heads/$BRANCH" >/dev/null || die "invalid branch"
+if git -C "$EXPORT_DIR" ls-remote --exit-code --heads "$REMOTE" "refs/heads/$BRANCH" >/dev/null; then
+  die "branch already exists, use the audited export to update its current history"
+else
+  [ "$?" -eq 2 ] || die "could not check the remote branch"
+fi
+git -C "$EXPORT_DIR" init -b "$BRANCH" >/dev/null
+# A workstation's default Git identity can include a personal address or
+# hostname. Use a fixed public identity for this initial export only.
+export GIT_AUTHOR_NAME="Phora Safe Publish" GIT_AUTHOR_EMAIL="phora-safe-publish@example.invalid"
+export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
+git -C "$EXPORT_DIR" add -A
+mkdir "$BUILD_TMP/staged"
+git -C "$EXPORT_DIR" checkout-index -a --prefix="$BUILD_TMP/staged/"
+audit_snapshot "$BUILD_TMP/staged"
+git -C "$EXPORT_DIR" commit --no-gpg-sign -m "Initial Phora source export" >/dev/null
+if [ "$CONFIRM_PUBLIC" -eq 1 ]; then
+  note "Pushing branch '$BRANCH' to public remote..."
+else
+  note "Pushing branch '$BRANCH' to private remote..."
+fi
+git -C "$EXPORT_DIR" push "$REMOTE" "HEAD:refs/heads/$BRANCH"

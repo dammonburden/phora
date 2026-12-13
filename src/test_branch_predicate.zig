@@ -59,12 +59,12 @@ test "branch predicate handlers expose pair and do not cross CFG block entries o
         try std.testing.expectEqual(@as(usize, if (iteration == 0 or iteration == 3) 1 else 0), countEvidence(disassembly));
         const encoded = try json.stringify(a, disassembly);
         if (iteration == 0) {
-            try std.testing.expect(std.mem.indexOf(u8, encoded, "unsigned(left_before) > unsigned(right_operand)") != null);
-            try std.testing.expect(std.mem.indexOf(u8, encoded, "input_before_instruction") != null);
+            try std.testing.expect(std.mem.find(u8, encoded, "unsigned(left_before) > unsigned(right_operand)") != null);
+            try std.testing.expect(std.mem.find(u8, encoded, "input_before_instruction") != null);
         }
         const pack = try call(ctx, "get_semantic_slice", .{ .doc_id = doc_id, .addresses = "0x1000", .view = "pack", .max_chars = 30000 });
         const pack_encoded = try json.stringify(a, pack);
-        try std.testing.expectEqual(iteration == 0 or iteration == 3, std.mem.indexOf(u8, pack_encoded, "adjacent SUBS/CMP if executed") != null);
+        try std.testing.expectEqual(iteration == 0 or iteration == 3, std.mem.find(u8, pack_encoded, "adjacent SUBS/CMP if executed") != null);
         _ = try call(ctx, "close_document", .{ .doc_id = doc_id });
     }
 }

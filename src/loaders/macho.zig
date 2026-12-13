@@ -259,6 +259,7 @@ const ParseResult = struct {
     }
 
     fn deinit(self: *ParseResult) void {
+        for (self.segments.items) |seg| self.segments.allocator.free(seg.sections);
         self.segments.deinit();
         self.symbols.deinit();
         self.imports.deinit();
@@ -432,7 +433,7 @@ fn parseMacho(
     const arch = cpuTypeToArch(cputype) orelse return MachoError.UnsupportedCpuType;
 
     var result = ParseResult.init(allocator);
-    errdefer result.deinit();
+    defer result.deinit();
     result.arch = arch;
 
     // Walk load commands
@@ -476,10 +477,13 @@ fn parseMacho(
 
     // Build the Document
     var doc = Document.init(allocator, doc_id, path, data);
+    errdefer doc.deinit();
     doc.format = .macho;
     doc.arch = result.arch;
     doc.entry_point = result.entry_point;
-    doc.segments = result.segments.toOwnedSlice() catch return MachoError.OutOfMemory;
+    // Borrow until construction succeeds. The parser still owns all section
+    // arrays if a later allocation fails while building the document.
+    doc.segments = result.segments.items;
 
     // Hardening fields
     const flags = maybeSwap32(header.flags, needs_swap);
@@ -574,10 +578,7 @@ fn parseMacho(
         }
     }
 
-    // Copy imports
-    for (result.imports.items) |imp| {
-        doc.imports.append(imp) catch return MachoError.OutOfMemory;
-    }
+    std.mem.swap(@TypeOf(doc.imports), &doc.imports, &result.imports);
 
     // Map stub addresses to imports via the indirect symbol table.
     // Each __auth_stubs/__stubs section has reserved1 = starting index into
@@ -626,12 +627,7 @@ fn parseMacho(
         }
     }
 
-    // Free intermediate ParseResult arrays (segments was consumed via toOwnedSlice)
-    result.symbols.deinit();
-    result.imports.deinit();
-    result.dylibs.deinit();
-    result.func_starts.deinit();
-
+    doc.segments = try result.segments.toOwnedSlice();
     return doc;
 }
 
@@ -693,7 +689,8 @@ fn parseSegment64(
         sect_offset += @sizeOf(SectionHeader64);
     }
 
-    const segment = Segment{
+    try result.segments.ensureUnusedCapacity(1);
+    result.segments.appendAssumeCapacity(.{
         .name = segname,
         .start = vmaddr,
         .length = vmsize,
@@ -701,8 +698,7 @@ fn parseSegment64(
         .permissions = vmProtToPermissions(initprot),
         .file_offset = fileoff,
         .file_size = filesize,
-    };
-    result.segments.append(segment) catch return MachoError.OutOfMemory;
+    });
 }
 
 fn parseSymtab(
@@ -1193,6 +1189,29 @@ fn boundaryFixture() [1024]u8 {
     W.u32le(&data, 0x210, 0xd65f03c0);
     W.u32le(&data, 0x240, 0xd65f03c0);
     return data;
+}
+
+fn checkLoaderOwnership(a: std.mem.Allocator) !void {
+    var bytes = boundaryFixture();
+    bytes[0x314] = N_EXT | N_UNDF;
+    bytes[0x315] = 0;
+    var doc = try parse(a, 1, "ownership", &bytes, .{});
+    defer {
+        for (doc.segments) |seg| a.free(seg.sections);
+        a.free(doc.segments);
+        doc.deinit();
+    }
+    try std.testing.expectEqualStrings("L_cold", doc.imports.items[0].name);
+    try std.testing.expectEqualStrings("__text", doc.segments[0].sections[0].name);
+}
+
+test "Mach-O parser releases nested sections on failed allocations and late errors" {
+    const t = std.testing;
+    try t.checkAllAllocationFailures(t.allocator, checkLoaderOwnership, .{});
+    var bytes = boundaryFixture();
+    // Reject a later command after the section list has been allocated.
+    std.mem.writeInt(u32, bytes[188..192], 0, .little);
+    try t.expectError(error.InvalidLoadCommand, parse(t.allocator, 1, "short-command", &bytes, .{}));
 }
 
 test "linker boundaries survive internal labels returns and call targets in thin and FAT images" {

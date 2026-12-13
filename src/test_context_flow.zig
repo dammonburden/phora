@@ -35,7 +35,7 @@ test "tiny full context exposes loop provenance and budget-safe CFG continuation
         for (cfg.object.get("basic_blocks").?.array.items) |block| {
             const execution = block.object.get("execution").?;
             const text = execution.object.get("text").?.string;
-            try std.testing.expect(std.mem.indexOf(u8, text, "; word=") != null);
+            try std.testing.expect(std.mem.find(u8, text, "; word=") != null);
             instruction_rows += @intCast(execution.object.get("emitted_steps").?.integer);
         }
         try std.testing.expectEqual(@as(usize, 4), instruction_rows);
@@ -51,7 +51,7 @@ test "tiny full context exposes loop provenance and budget-safe CFG continuation
         const deferred = small.object.get("control_flow_evidence").?;
         try std.testing.expectEqualStrings("deferred", deferred.object.get("status").?.string);
         const next = deferred.object.get("next_call").?.object.get("arguments").?;
-        const expected = try std.fmt.allocPrint(a, "0x{x}", .{base});
+        const expected = try a.print("0x{x}", .{base});
         try std.testing.expectEqualStrings(expected, next.object.get("function_address").?.string);
         try std.testing.expect(next.object.get("include_disassembly").?.bool);
         try std.testing.expectEqualStrings("execution", next.object.get("instruction_view").?.string);

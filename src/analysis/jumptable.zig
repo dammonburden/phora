@@ -114,7 +114,7 @@ fn mnemEql(a: []const u8, b: []const u8) bool {
 }
 
 fn parseHex(text: []const u8) ?u64 {
-    if (std.mem.indexOf(u8, text, "0x")) |idx| {
+    if (std.mem.find(u8, text, "0x")) |idx| {
         var i: usize = idx + 2;
         const start = i;
         while (i < text.len) : (i += 1) {
@@ -226,7 +226,7 @@ fn findArm64EntryCount(
         }
         // cmp Wn, #imm
         if (mnemEql(m, "cmp") or mnemEql(m, "subs")) {
-            if (std.mem.indexOf(u8, ops, "#")) |hash_idx| {
+            if (std.mem.find(u8, ops, "#")) |hash_idx| {
                 const tail = ops[hash_idx + 1 ..];
                 // Try hex first then decimal.
                 if (parseHex(tail)) |v| {
@@ -304,8 +304,8 @@ fn detectArm64Relative(
         if (add_idx == null and mnemEql(m, "add")) {
             // Look for shape like "x1, x1, w2, uxtw #2" — the #2 hint means
             // base += offset << 2, characteristic of tbb/tbh.
-            if (std.mem.indexOf(u8, ops, "uxtw") != null and
-                std.mem.indexOf(u8, ops, "#2") != null)
+            if (std.mem.find(u8, ops, "uxtw") != null and
+                std.mem.find(u8, ops, "#2") != null)
             {
                 add_idx = i;
                 continue;
@@ -383,8 +383,8 @@ fn detectArm64Absolute(
 
         if (ldr_idx == null and mnemEql(m, "ldr")) {
             // Want shape "x?, [x?, x?, lsl #3]"
-            if (std.mem.indexOf(u8, ops, "lsl") != null and
-                std.mem.indexOf(u8, ops, "#3") != null)
+            if (std.mem.find(u8, ops, "lsl") != null and
+                std.mem.find(u8, ops, "#3") != null)
             {
                 ldr_idx = i;
                 continue;
@@ -449,7 +449,7 @@ fn detectArm64Absolute(
 /// Compute the target of a `[rip + disp]` operand given the instruction
 /// containing it (rip == addr-of-next-insn).
 fn ripRelTarget(inst: *const types.Instruction, ops: []const u8) ?u64 {
-    const idx = std.mem.indexOf(u8, ops, "rip") orelse return null;
+    const idx = std.mem.find(u8, ops, "rip") orelse return null;
     const tail = ops[idx + 3 ..];
     // Look for "+ 0xNN" or "- 0xNN".
     var sign: i64 = 1;
@@ -482,10 +482,10 @@ fn detectX86_64(
 
     // Direct memory form: jmp qword ptr [rZ*8 + 0xTABLE]
     // (no rip — table is an absolute 32-bit imm; only valid for non-PIC.)
-    if (std.mem.indexOf(u8, branch_ops, "qword ptr [") != null and
-        std.mem.indexOf(u8, branch_ops, "rip") == null)
+    if (std.mem.find(u8, branch_ops, "qword ptr [") != null and
+        std.mem.find(u8, branch_ops, "rip") == null)
     {
-        if (std.mem.indexOf(u8, branch_ops, "*8")) |_| {
+        if (std.mem.find(u8, branch_ops, "*8")) |_| {
             // The disp is the table address.
             const table_addr = parseHex(branch_ops) orelse return null;
             // Default to 8 entries — no cmp lookback path implemented here.
@@ -519,7 +519,7 @@ fn detectX86_64(
     }
 
     // Register-indirect: jmp rX  — walk back to determine table style.
-    if (std.mem.indexOf(u8, branch_ops, "[") != null) return null; // already handled
+    if (std.mem.find(u8, branch_ops, "[") != null) return null; // already handled
     return try detectX86_64FromRegister(allocator, binary_data, instructions, branch_idx, image_base);
 }
 
@@ -550,9 +550,9 @@ fn detectX86_64FromRegister(
         if (load_idx == null and add_idx == null and mnemEql(m, "add")) {
             // Only register-only adds (no [, no immediate constants, no rip).
             // Operand should look like "rdx, rax".
-            if (std.mem.indexOf(u8, ops, "[") == null and
-                std.mem.indexOf(u8, ops, "0x") == null and
-                std.mem.indexOf(u8, ops, "rip") == null)
+            if (std.mem.find(u8, ops, "[") == null and
+                std.mem.find(u8, ops, "0x") == null and
+                std.mem.find(u8, ops, "rip") == null)
             {
                 add_idx = i;
                 continue;
@@ -560,17 +560,17 @@ fn detectX86_64FromRegister(
         }
         if (load_idx == null and (mnemEql(m, "movsxd") or mnemEql(m, "mov"))) {
             // mov/movsxd reading from [rX + rY*W]
-            if (std.mem.indexOf(u8, ops, "[") != null and
-                std.mem.indexOf(u8, ops, "rip") == null)
+            if (std.mem.find(u8, ops, "[") != null and
+                std.mem.find(u8, ops, "rip") == null)
             {
-                if (mnemEql(m, "movsxd") and std.mem.indexOf(u8, ops, "*4") != null) {
+                if (mnemEql(m, "movsxd") and std.mem.find(u8, ops, "*4") != null) {
                     entry_width = 4;
                     entries_are_absolute = false;
                     load_idx = i;
                     continue;
                 }
-                if (mnemEql(m, "mov") and std.mem.indexOf(u8, ops, "*8") != null and
-                    std.mem.indexOf(u8, ops, "qword") != null)
+                if (mnemEql(m, "mov") and std.mem.find(u8, ops, "*8") != null and
+                    std.mem.find(u8, ops, "qword") != null)
                 {
                     entry_width = 8;
                     entries_are_absolute = true;
@@ -581,7 +581,7 @@ fn detectX86_64FromRegister(
         }
         if (load_idx != null and lea_idx == null and mnemEql(m, "lea")) {
             // We need a rip-relative lea producing the table address.
-            if (std.mem.indexOf(u8, ops, "rip") != null) {
+            if (std.mem.find(u8, ops, "rip") != null) {
                 lea_idx = i;
                 break;
             }
@@ -647,7 +647,7 @@ fn findX86_64EntryCount(
         }
         if (mnemEql(m, "cmp")) {
             // "cmp <reg>, 0xNN" or "cmp <reg>, NN"
-            if (std.mem.lastIndexOf(u8, ops, ",")) |comma| {
+            if (std.mem.findLast(u8, ops, ",")) |comma| {
                 const tail_raw = ops[comma + 1 ..];
                 var t = tail_raw;
                 while (t.len > 0 and (t[0] == ' ' or t[0] == '\t')) t = t[1..];
@@ -688,7 +688,7 @@ fn detectMips32(
     const branch = &instructions[branch_idx];
     if (!mnemEql(branch.mnemonic, "jr")) return null;
     // Don't treat `jr $ra` (return) as a switch.
-    if (std.mem.indexOf(u8, opText(branch), "ra") != null) return null;
+    if (std.mem.find(u8, opText(branch), "ra") != null) return null;
 
     const start = lookbackStart(branch_idx);
     if (branch_idx == 0) return null;
@@ -735,14 +735,14 @@ fn detectMips32(
     const hi = parseHex(lui_ops) orelse return null;
     var lo: u64 = 0;
     if (ori_idx) |oi| {
-        if (std.mem.lastIndexOf(u8, opText(&instructions[oi]), ",")) |c| {
+        if (std.mem.findLast(u8, opText(&instructions[oi]), ",")) |c| {
             const tail = opText(&instructions[oi])[c + 1 ..];
             if (parseHex(tail)) |v| lo = v;
         }
     } else {
         // Try the lw's displacement: "lw $t9, 0xLO($v0)"
         const lw_ops = opText(&instructions[lw_idx.?]);
-        if (std.mem.indexOf(u8, lw_ops, ",")) |c| {
+        if (std.mem.find(u8, lw_ops, ",")) |c| {
             const tail = lw_ops[c + 1 ..];
             if (parseHex(tail)) |v| lo = v;
         }
@@ -801,7 +801,7 @@ fn findMips32EntryCount(
             continue;
         }
         if (mnemEql(m, "sltiu") or mnemEql(m, "sltu") or mnemEql(m, "slti")) {
-            if (std.mem.lastIndexOf(u8, ops, ",")) |c| {
+            if (std.mem.findLast(u8, ops, ",")) |c| {
                 const tail = ops[c + 1 ..];
                 if (parseHex(tail)) |v| {
                     found_imm = v;

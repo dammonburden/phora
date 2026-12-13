@@ -220,7 +220,7 @@ fn parseLengthPrefixed(mangled: []const u8, pos: *usize) ?[]const u8 {
     while (pos.* + digit_count < mangled.len and
         mangled[pos.* + digit_count] >= '0' and mangled[pos.* + digit_count] <= '9')
     {
-        length = length * 10 + (mangled[pos.* + digit_count] - '0');
+        length = length *| 10 +| @as(usize, mangled[pos.* + digit_count] - '0'); // saturate: never wrap
         digit_count += 1;
     }
 
@@ -228,7 +228,7 @@ fn parseLengthPrefixed(mangled: []const u8, pos: *usize) ?[]const u8 {
 
     pos.* += digit_count;
 
-    if (pos.* + length > mangled.len) return null;
+    if (length > mangled.len - pos.*) return null; // not pos + length: that overflows on a saturated length
 
     const result = mangled[pos.* .. pos.* + length];
     pos.* += length;
@@ -289,18 +289,18 @@ fn buildDemangledName(
     if (type_name) |tn| {
         if (member_name) |mn| {
             // module.Type.member
-            return std.fmt.allocPrint(allocator, "{s}.{s}.{s}{s}", .{ module, tn, mn, kind_suffix });
+            return allocator.print("{s}.{s}.{s}{s}", .{ module, tn, mn, kind_suffix });
         }
         // module.Type
-        return std.fmt.allocPrint(allocator, "{s}.{s}{s}", .{ module, tn, kind_suffix });
+        return allocator.print("{s}.{s}{s}", .{ module, tn, kind_suffix });
     }
 
     // module-level function
     if (member_name) |mn| {
-        return std.fmt.allocPrint(allocator, "{s}.{s}{s}", .{ module, mn, kind_suffix });
+        return allocator.print("{s}.{s}{s}", .{ module, mn, kind_suffix });
     }
 
-    return std.fmt.allocPrint(allocator, "{s}{s}", .{ module, kind_suffix });
+    return allocator.print("{s}{s}", .{ module, kind_suffix });
 }
 
 /// Fallback for names we can partially demangle.

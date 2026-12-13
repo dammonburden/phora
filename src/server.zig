@@ -23,12 +23,9 @@ pub const McpServer = struct {
     http_config: http.Config,
     session_timeout_ms: i64,
     session_mutex: std.Io.Mutex,
-    /// v7.15.0 B2: per-session notification queues. Keyed by session id.
-    /// Broadcast notifications (e.g. `tools/list_changed`) get fanned out to
-    /// every key in this map at queue time. Stdio uses the sentinel
-    /// `STDIO_SESSION` key. Each value's strings are owned by `allocator`;
-    /// drainNotifications transfers ownership to the caller.
-    pending_notifications: std.StringHashMap(std.array_list.Managed([]const u8)),
+    /// Queues own both their keys and messages. A request header may be
+    /// released before its notifications are drained by the client.
+    pending_notifications: std.StringHashMap(NotificationList),
     notification_mutex: std.Io.Mutex,
 
     /// v7.15.0 B2: stdio transport has no explicit session header, so all
@@ -36,6 +33,7 @@ pub const McpServer = struct {
     pub const STDIO_SESSION: []const u8 = "__stdio__";
 
     const Self = @This();
+    const NotificationList = std.array_list.Managed([]const u8);
 
     /// MCP standard syslog levels (`logging/setLevel` per RFC 5424). Order
     /// matters — `info` (3) > `debug` (2). Numerically higher = more severe.
@@ -96,22 +94,29 @@ pub const McpServer = struct {
             .http_config = config,
             .session_timeout_ms = 30 * 60 * 1000, // 30 minutes
             .session_mutex = .init,
-            .pending_notifications = std.StringHashMap(std.array_list.Managed([]const u8)).init(allocator),
+            .pending_notifications = std.StringHashMap(NotificationList).init(allocator),
             .notification_mutex = .init,
         };
     }
 
     pub fn deinit(self: *Self) void {
+        // Background work can enqueue notifications until its last instruction.
+        self.store.background_jobs.await(self.io) catch {};
         var qit = self.pending_notifications.iterator();
         while (qit.next()) |entry| {
-            for (entry.value_ptr.items) |n| {
-                self.allocator.free(n);
-            }
-            entry.value_ptr.deinit();
+            self.freeQueue(entry.key_ptr.*, entry.value_ptr.*);
         }
         self.pending_notifications.deinit();
         self.store.deinit();
+        var ids = self.sessions.keyIterator();
+        while (ids.next()) |id| self.allocator.free(id.*);
         self.sessions.deinit();
+    }
+
+    fn freeQueue(self: *Self, key: []const u8, queue: NotificationList) void {
+        for (queue.items) |message| self.allocator.free(message);
+        queue.deinit();
+        self.allocator.free(key);
     }
 
     /// Append a heap-owned `msg` (allocated with `self.allocator`) to the
@@ -123,7 +128,13 @@ pub const McpServer = struct {
             return;
         };
         if (!gop.found_existing) {
-            gop.value_ptr.* = std.array_list.Managed([]const u8).init(self.allocator);
+            const owned_id = self.allocator.dupe(u8, session_id) catch {
+                self.pending_notifications.removeByPtr(gop.key_ptr);
+                self.allocator.free(msg);
+                return;
+            };
+            gop.key_ptr.* = owned_id;
+            gop.value_ptr.* = NotificationList.init(self.allocator);
         }
         gop.value_ptr.append(msg) catch {
             self.allocator.free(msg);
@@ -138,37 +149,36 @@ pub const McpServer = struct {
         self.queueBroadcastNotification(method);
     }
 
-    /// v7.15.0 B2: explicit broadcast variant. Posts the same JSON message to
-    /// every known session's queue (and to the stdio sentinel slot so the
-    /// stdio loop sees it too). Each session gets its own heap copy.
+    /// Initialized stdio and HTTP clients both have a session queue.
+    /// Use the sentinel only when there is no session to notify.
     pub fn queueBroadcastNotification(self: *Self, method: []const u8) void {
         // Build one canonical message; copy per-session below so each queue
         // owns its bytes independently.
-        const template = std.fmt.allocPrint(self.allocator, "{{\"jsonrpc\":\"2.0\",\"method\":\"{s}\"}}", .{method}) catch return;
+        const template = self.allocator.print("{{\"jsonrpc\":\"2.0\",\"method\":\"{s}\"}}", .{method}) catch return;
         defer self.allocator.free(template);
 
-        // Collect destination keys under session_mutex first to avoid holding
-        // session_mutex while we manipulate the notification map.
-        var dests = std.array_list.Managed([]const u8).init(self.allocator);
-        defer dests.deinit();
-        {
-            self.session_mutex.lockUncancelable(self.io);
-            defer self.session_mutex.unlock(self.io);
-            var sit = self.sessions.iterator();
-            while (sit.next()) |se| {
-                dests.append(se.key_ptr.*) catch {};
-            }
-        }
-        // Always include the stdio sentinel so stdio drains see broadcasts even
-        // when no HTTP session has been initialized.
-        dests.append(STDIO_SESSION) catch {};
-
+        // Keep session keys alive throughout fan-out. Expiration takes the
+        // same lock order, session first and notification second.
+        self.session_mutex.lockUncancelable(self.io);
+        defer self.session_mutex.unlock(self.io);
         self.notification_mutex.lockUncancelable(self.io);
         defer self.notification_mutex.unlock(self.io);
-        for (dests.items) |sid| {
-            const copy = self.allocator.dupe(u8, template) catch continue;
-            self.enqueueLocked(sid, copy);
+        const coalesce = std.mem.endsWith(u8, method, "/list_changed");
+        var ids = self.sessions.keyIterator();
+        while (ids.next()) |id| self.broadcastLocked(id.*, template, coalesce);
+        if (self.sessions.count() == 0) self.broadcastLocked(STDIO_SESSION, template, coalesce);
+    }
+
+    fn broadcastLocked(self: *Self, sid: []const u8, template: []const u8, coalesce: bool) void {
+        // A pending list-change event already tells a slow reader to refresh.
+        if (coalesce) {
+            if (self.pending_notifications.get(sid)) |queue| {
+                for (queue.items) |message| {
+                    if (std.mem.eql(u8, message, template)) return;
+                }
+            }
         }
+        self.enqueueLocked(sid, self.allocator.dupe(u8, template) catch return);
     }
 
     /// v7.11 W5: queue an MCP `notifications/progress` notification.
@@ -209,6 +219,8 @@ pub const McpServer = struct {
         data_text: []const u8,
         data_context_json: []const u8,
     ) void {
+        // A detached worker may only broadcast. It has no log recipient.
+        if (session_id.len == 0) return;
         // Look up session log level (default info if not found).
         const min_level: LogLevel = blk: {
             self.session_mutex.lockUncancelable(self.io);
@@ -216,7 +228,7 @@ pub const McpServer = struct {
             if (self.sessions.get(session_id)) |state| break :blk state.log_level;
             break :blk .info;
         };
-        if (@intFromEnum(level) < @intFromEnum(min_level)) return;
+        if (@backingInt(level) < @backingInt(min_level)) return;
 
         var buf = std.Io.Writer.Allocating.init(self.allocator);
         defer buf.deinit();
@@ -256,55 +268,24 @@ pub const McpServer = struct {
 
     /// Public entry point for processing a JSON-RPC request (used by stdio transport).
     /// Pass null session_id on first call; the server creates one automatically.
-    /// Extract session_id from the response and pass it on subsequent calls.
+    /// Copy any session ID needed for future calls before response.deinit().
     pub fn processRequest(self: *Self, request_body: []const u8, session_id: ?[]const u8) http.HttpResponse {
         const context = http.RequestContext{ .session_id = session_id, .method = "POST", .path = "/" };
         return self.handleHttpRequest(request_body, context);
     }
 
-    /// HTTP request handler — called by http.zig for each POST /mcp.
-    /// v7.15.0 B1 pass 2 NOTE (DEFERRED again to v7.15.2): originally tried to
-    /// wrap this in `var arena = ArenaAllocator.init(self.allocator); defer arena.deinit();`
-    /// and dupe the response body onto `self.allocator` so the per-request arena
-    /// could be reclaimed before this returns. Concurrent stress tests crashed
-    /// the worker thread under that wrapping (HTTP timeouts then SIGSEGV).
-    ///
-    /// v7.15.1 A2 audit (in scope of the call_index hotfix) walked every
-    /// `rw_lock.lock()` and `rw_lock.lockShared()` site in tools.zig — all
-    /// 49 sites pair with a `defer ...unlock()` (or scoped manual unlock for
-    /// short, return-free blocks). No unbalanced exclusive lock found, so the
-    /// concurrent-stress hang's root cause is NOT a tool-handler lock leak.
-    /// Per the v7.15.1 plan, A4 (arena.deinit reintroduction) is gated on a
-    /// confirmed A2 fix; with A2 deferred, A4 also defers to v7.15.2.
-    ///
-    /// Pass-1 doc/db ownership shift to store.allocator (shipped in v7.15.0)
-    /// remains in force — close_document actually frees the document. v7.15.1
-    /// A1 plus this audit clear the SIGABRT regression that v7.15.0 surfaced.
-    /// Per-request arenas still leak until the concurrent-stress hang is
-    /// diagnosed in v7.15.2.
+    /// The transport releases the whole arena once the response is written.
+    /// Nothing stored on the server may borrow the request, its parsed JSON,
+    /// or an allocator pointing into this stack frame.
     fn handleHttpRequest(self: *Self, request_body: []const u8, context: http.RequestContext) http.HttpResponse {
-        // Allocate a per-request arena for response building.
-        // The response body is allocated in this arena and must outlive this function
-        // because the HTTP layer sends it after handleHttpRequest returns.
-        // Pre-v7.15.0 behavior — arena leaks per request, reclaimed at process exit.
         var arena = std.heap.ArenaAllocator.init(self.allocator);
-        const alloc = arena.allocator();
-        // NOTE: arena deinit deferred to v7.15.2 (see comment block above).
-
-        // Forward to the original implementation (now factored into a sub-function
-        // so v7.15.2 can reintroduce the dupe/deinit wrapper without further edits).
-        return self.handleHttpRequestInArena(alloc, request_body, context);
+        var response = self.handleHttpRequestInArena(arena.allocator(), request_body, context);
+        response.arena = arena;
+        return response;
     }
 
-    /// v7.15.0 B1 pass 2 scaffold (still deferred): original request handler
-    /// scoped to a single arena allocator. v7.15.2 will reintroduce the
-    /// arena.deinit() wrapper once the concurrent-stress crash is diagnosed.
     fn handleHttpRequestInArena(self: *Self, alloc: Allocator, request_body: []const u8, context: http.RequestContext) http.HttpResponse {
-
-        // Parse JSON-RPC request FIRST to extract method (needed for session auth).
-        const parsed = std.json.parseFromSlice(json.JsonRpcRequest, alloc, request_body, .{
-            .ignore_unknown_fields = true,
-        }) catch {
+        const req = json.parseLeaky(json.JsonRpcRequest, alloc, request_body) catch {
             const body = json.jsonRpcError(alloc, null, json.PARSE_ERROR, "Parse error") catch
                 return self.httpError(alloc, "parse error");
             return .{
@@ -315,11 +296,11 @@ pub const McpServer = struct {
             };
         };
 
-        const req = parsed.value;
         const rpc_id = req.id;
 
         // Get or create session (method-aware: only initialize can create without header).
-        const session_id = self.resolveSession(context, req.method) catch |err| {
+        const session_id = self.resolveSession(alloc, context, req.method) catch |err| {
+            if (err == error.OutOfMemory) return httpErrorStatic();
             if (err == error.SessionExpired) {
                 return .{
                     .status = 404,
@@ -336,7 +317,6 @@ pub const McpServer = struct {
                 .session_id = null,
             };
         };
-        self.touchSession(session_id);
         self.expireSessions();
 
         // Route the method.
@@ -439,7 +419,9 @@ pub const McpServer = struct {
         self.session_mutex.unlock(self.io);
 
         const result =
-            \\{"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":true},"logging":{},"prompts":{},"resources":{"listChanged":true}},"serverInfo":{"name":"phora","version":"7.17.0"},"instructions":"Phora compiles binaries (Mach-O / ELF / PE / PBP / PSX-EXE / APK, ARM64 / ARM32 / MIPS32 / x86_64 / x86, <=500 MiB) into LLM-native context. Workflow: (1) `load_binary path=...` (raw needs `options.arch`; optional `options.base`/`options.entry`; system-cache images can be inspected via `path=dyld_shared_cache:<image>`). (2) `get_binary_context` — adaptive planner; call FIRST after load_binary. Auto-dispatches: tiny binaries get full enumeration, medium binaries delegate to get_remake_frontier, huge/opaque binaries return a manifest. (3) `get_semantic_slice view=pack scope=cluster` for instruction evidence and references; `get_cfg include_disassembly=true` for control flow, `read_bytes` for exact bytes. `disassemble_range` adds encoding-backed instruction effects with explicit coverage; `lift` returns heuristic IR. (4) `annotate` to name funcs you understand — annotations propagate. (5) `save_project` to persist; `load_project` to resume. Available prompts: `start-here`, `remake-spec`, `find-crypto`, `find-strings`, `compare-binaries`, `understand-function`, `understand-subsystem`, `iterative-rename`, `analyze-binary`. Call prompts with `prompts/get name=<name>`. Loaded docs are also exposed as MCP resources (`@phora:phora://doc/{id}`). Targeted analysis: `search type=string_refs|writers_of|capabilities`, `get_hardening_report`, `get_embedded_resources`, `compare include_similar=true`, and `suggest_names addresses=...`. Omit `doc_id` when one doc is loaded."}
+            \\{"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":true},"logging":{},"prompts":{},"resources":{"listChanged":true}},"serverInfo":{"name":"phora","version":"
+        ++ runtime.version ++
+            \\"},"instructions":"Phora compiles binaries (Mach-O / ELF / PE / PBP / PSX-EXE / APK, ARM64 / ARM32 / MIPS32 / x86_64 / x86, <=500 MiB) into LLM-native context. Workflow: (1) `load_binary path=...` (raw needs `options.arch`; optional `options.base`/`options.entry`; system-cache images can be inspected via `path=dyld_shared_cache:<image>`). (2) `get_binary_context` — adaptive planner; call FIRST after load_binary. Auto-dispatches: tiny binaries get full enumeration, medium binaries delegate to get_remake_frontier, huge/opaque binaries return a manifest. (3) `get_semantic_slice view=pack scope=cluster` for instruction evidence and references; `get_cfg include_disassembly=true` for control flow, `read_bytes` for exact bytes. `disassemble_range` adds encoding-backed instruction effects with explicit coverage; `lift` returns heuristic IR. (4) `annotate` to name funcs you understand — annotations propagate. (5) `save_project` to persist; `load_project` to resume. Available prompts: `start-here`, `remake-spec`, `find-crypto`, `find-strings`, `compare-binaries`, `understand-function`, `understand-subsystem`, `iterative-rename`, `analyze-binary`. Call prompts with `prompts/get name=<name>`. Loaded docs are also exposed as MCP resources (`@phora:phora://doc/{id}`). Targeted analysis: `search type=string_refs|writers_of|capabilities`, `get_hardening_report`, `get_embedded_resources`, `compare include_similar=true`, and `suggest_names addresses=...`. Omit `doc_id` when one doc is loaded."}
         ;
 
         const body = json.jsonRpcSuccess(alloc, rpc_id, result) catch
@@ -473,25 +455,22 @@ pub const McpServer = struct {
         const w = &buf.writer;
         w.writeAll("{\"roots\":[") catch {};
 
-        self.store.mutex.lockUncancelable(self.io);
-        var it = self.store.documents.valueIterator();
-        var first = true;
-        while (it.next()) |entry| {
-            if (!first) w.writeByte(',') catch {};
-            first = false;
+        self.store.lifetime.lockSharedUncancelable(self.io);
+        defer self.store.lifetime.unlockShared(self.io);
+        const entries = self.store.snapshot(alloc) catch return httpErrorStatic();
+        for (entries, 0..) |entry, i| {
+            if (i != 0) w.writeByte(',') catch {};
             w.writeAll("{\"uri\":") catch {};
             // Build file:// URI
             var uri_buf = std.Io.Writer.Allocating.init(alloc);
             uri_buf.writer.writeAll("file://") catch {};
-            uri_buf.writer.writeAll(entry.*.doc.path) catch {};
+            uri_buf.writer.writeAll(entry.doc.path) catch {};
             json.writeJsonString(w, uri_buf.written()) catch {};
             w.writeAll(",\"name\":") catch {};
-            const basename = std.fs.path.basename(entry.*.doc.path);
+            const basename = std.Io.Dir.path.basename(entry.doc.path);
             json.writeJsonString(w, basename) catch {};
             w.writeByte('}') catch {};
         }
-        self.store.mutex.unlock(self.io);
-
         w.writeAll("]}") catch {};
         const result = buf.toOwnedSlice() catch return self.httpError(alloc, "OOM");
         const body = json.jsonRpcSuccess(alloc, rpc_id, result) catch return self.httpError(alloc, "OOM");
@@ -503,13 +482,11 @@ pub const McpServer = struct {
         const w = &buf.writer;
         w.writeAll("{\"resources\":[") catch {};
 
-        self.store.mutex.lockUncancelable(self.io);
-        var it = self.store.documents.iterator();
-        var first = true;
-        while (it.next()) |kv| {
-            const entry = kv.value_ptr.*;
-            if (!first) w.writeByte(',') catch {};
-            first = false;
+        self.store.lifetime.lockSharedUncancelable(self.io);
+        defer self.store.lifetime.unlockShared(self.io);
+        const entries = self.store.snapshot(alloc) catch return httpErrorStatic();
+        for (entries, 0..) |entry, i| {
+            if (i != 0) w.writeByte(',') catch {};
             // URI
             w.writeAll("{\"uri\":") catch {};
             var uri_buf = std.Io.Writer.Allocating.init(alloc);
@@ -517,7 +494,7 @@ pub const McpServer = struct {
             json.writeJsonString(w, uri_buf.written()) catch {};
             // name
             w.writeAll(",\"name\":") catch {};
-            const basename = std.fs.path.basename(entry.doc.path);
+            const basename = std.Io.Dir.path.basename(entry.doc.path);
             json.writeJsonString(w, basename) catch {};
             // mimeType
             w.writeAll(",\"mimeType\":\"application/json\"") catch {};
@@ -528,12 +505,11 @@ pub const McpServer = struct {
             dw.writeAll(entry.doc.format.toString()) catch {};
             dw.writeByte(' ') catch {};
             dw.writeAll(entry.doc.arch.toString()) catch {};
-            dw.print(" — {d} procedures, {d} strings", .{ entry.doc.procedures.items.len, entry.doc.strings.items.len }) catch {};
+            const image = entry.image();
+            dw.print(", {d} procedures, {d} strings", .{ image.procedures.items.len, image.strings.items.len }) catch {};
             json.writeJsonString(w, desc_buf.written()) catch {};
             w.writeByte('}') catch {};
         }
-        self.store.mutex.unlock(self.io);
-
         w.writeAll("]}") catch {};
         const result_json = buf.toOwnedSlice() catch return self.httpError(alloc, "OOM");
         const body = json.jsonRpcSuccess(alloc, rpc_id, result_json) catch return self.httpError(alloc, "OOM");
@@ -567,7 +543,10 @@ pub const McpServer = struct {
             return .{ .status = 200, .body = body, .content_type = "application/json", .session_id = session_id };
         };
 
-        // Look up document
+        // Resource methods bypass tools.dispatch. Keep the entry alive after
+        // get() releases the document map mutex and until the copy is complete.
+        self.store.lifetime.lockSharedUncancelable(self.io);
+        defer self.store.lifetime.unlockShared(self.io);
         const entry = self.store.get(doc_id) orelse {
             const body = json.jsonRpcError(alloc, rpc_id, json.INVALID_PARAMS, "document not found") catch
                 return self.httpError(alloc, "doc not found");
@@ -575,6 +554,7 @@ pub const McpServer = struct {
         };
 
         // Build the text content JSON: metadata + stats
+        const image = entry.image();
         var text_buf = std.Io.Writer.Allocating.init(alloc);
         const tw = &text_buf.writer;
         tw.writeAll("{") catch {};
@@ -589,24 +569,24 @@ pub const McpServer = struct {
         const addr_str = json.formatAddress(&addr_buf, entry.doc.entry_point);
         tw.writeAll(",\"entry_point\":") catch {};
         json.writeJsonString(tw, addr_str) catch {};
-        tw.print(",\"segment_count\":{d}", .{entry.doc.segments.len}) catch {};
+        tw.print(",\"segment_count\":{d}", .{image.segments.len}) catch {};
         tw.writeAll(",\"segments\":[") catch {};
-        for (entry.doc.segments, 0..) |seg, i| {
+        for (image.segments, 0..) |seg, i| {
             if (i > 0) tw.writeByte(',') catch {};
             tw.writeAll("{\"name\":") catch {};
             json.writeJsonString(tw, seg.name) catch {};
             var seg_buf: [20]u8 = undefined;
-            const seg_str = json.formatAddress(&seg_buf, seg.start);
+            const seg_str = json.formatAddress(&seg_buf, tools.applyRebaseDelta(seg.start, entry.rebase_delta));
             tw.writeAll(",\"start\":") catch {};
             json.writeJsonString(tw, seg_str) catch {};
             tw.print(",\"length\":{d},\"sections\":{d}", .{ seg.length, seg.sections.len }) catch {};
             tw.writeByte('}') catch {};
         }
         tw.writeAll("]") catch {};
-        tw.print(",\"procedure_count\":{d}", .{entry.doc.procedures.items.len}) catch {};
-        tw.print(",\"string_count\":{d}", .{entry.doc.strings.items.len}) catch {};
-        tw.print(",\"import_count\":{d}", .{entry.doc.imports.items.len}) catch {};
-        tw.print(",\"data_size\":{d}", .{entry.doc.data.len}) catch {};
+        tw.print(",\"procedure_count\":{d}", .{image.procedures.items.len}) catch {};
+        tw.print(",\"string_count\":{d}", .{image.strings.items.len}) catch {};
+        tw.print(",\"import_count\":{d}", .{image.imports.items.len}) catch {};
+        tw.print(",\"data_size\":{d}", .{image.data.len}) catch {};
         tw.writeAll("}") catch {};
 
         const text_content = text_buf.toOwnedSlice() catch return self.httpError(alloc, "OOM");
@@ -945,22 +925,25 @@ pub const McpServer = struct {
     // Session Management
     // ========================================================================
 
-    fn resolveSession(self: *Self, context: http.RequestContext, method: []const u8) ![]const u8 {
+    fn resolveSession(self: *Self, alloc: Allocator, context: http.RequestContext, method: []const u8) ![]const u8 {
         self.session_mutex.lockUncancelable(self.io);
         defer self.session_mutex.unlock(self.io);
         if (context.session_id) |sid| {
-            if (sid.len > 0) {
-                if (self.sessions.contains(sid)) {
-                    return sid;
-                }
-                return error.SessionExpired;
+            if (sid.len != 0) {
+                const state = self.sessions.getPtr(sid) orelse return error.SessionExpired;
+                state.session.last_active = runtime.realMillis(self.io);
+                // Neither a reused HTTP read buffer nor a concurrent timeout
+                // should invalidate the ID while this response is in flight.
+                return alloc.dupe(u8, state.session.id);
             }
         }
-        // Only initialize may create a new session without a header
-        if (std.mem.eql(u8, method, "initialize")) {
-            return try self.createSessionLocked();
+        if (!std.mem.eql(u8, method, "initialize")) return error.SessionRequired;
+        const id = try self.createSessionLocked();
+        errdefer {
+            _ = self.sessions.remove(id);
+            self.allocator.free(id);
         }
-        return error.SessionRequired;
+        return try alloc.dupe(u8, id);
     }
 
     fn createSessionLocked(self: *Self) ![]const u8 {
@@ -971,12 +954,13 @@ pub const McpServer = struct {
             var random_bytes: [16]u8 = undefined;
             self.io.random(&random_bytes);
             const hex = std.fmt.bytesToHex(random_bytes, .lower);
-            id = try std.fmt.allocPrint(self.allocator, "session-{s}", .{&hex});
+            id = try self.allocator.print("session-{s}", .{&hex});
             if (!self.sessions.contains(id)) break;
             self.allocator.free(id);
         }
         const now = runtime.realMillis(self.io);
 
+        errdefer self.allocator.free(id);
         try self.sessions.put(id, .{
             .session = .{
                 .id = id,
@@ -988,14 +972,6 @@ pub const McpServer = struct {
         });
 
         return id;
-    }
-
-    fn touchSession(self: *Self, session_id: []const u8) void {
-        self.session_mutex.lockUncancelable(self.io);
-        defer self.session_mutex.unlock(self.io);
-        if (self.sessions.getPtr(session_id)) |state| {
-            state.session.last_active = runtime.realMillis(self.io);
-        }
     }
 
     fn expireSessions(self: *Self) void {
@@ -1013,8 +989,13 @@ pub const McpServer = struct {
             }
         }
 
+        if (to_remove.items.len == 0) return;
+        self.notification_mutex.lockUncancelable(self.io);
+        defer self.notification_mutex.unlock(self.io);
         for (to_remove.items) |key| {
+            if (self.pending_notifications.fetchRemove(key)) |queue| self.freeQueue(queue.key, queue.value);
             _ = self.sessions.remove(key);
+            self.allocator.free(key);
         }
     }
 
@@ -1044,4 +1025,149 @@ pub fn serveWithHttpConfig(allocator: Allocator, io: std.Io, config: http.Config
     var server = McpServer.initWithHttpConfig(allocator, io, config);
     defer server.deinit();
     try server.start(io);
+}
+
+test "request arena owns the reply and header independently of input and session expiry" {
+    const t = std.testing;
+    var server = McpServer.init(t.allocator, t.io, 0);
+    defer server.deinit();
+    const sid = blk: {
+        const init_response = server.processRequest(
+            \\{"jsonrpc":"2.0","method":"initialize","id":1}
+        , null);
+        defer init_response.deinit();
+        try t.expectEqual(@as(u16, 200), init_response.status);
+        break :blk try t.allocator.dupe(u8, init_response.session_id.?);
+    };
+    defer t.allocator.free(sid);
+
+    const header = try t.allocator.dupe(u8, sid);
+    defer t.allocator.free(header);
+    const ping = server.processRequest(
+        \\{"jsonrpc":"2.0","method":"ping","id":2}
+    , header);
+    defer ping.deinit();
+    server.queueLogNotification(header, .info, "test", "for this session", "");
+    @memset(header, 'x');
+    try t.expectEqualStrings(sid, ping.session_id.?);
+    try t.expect(std.mem.find(u8, ping.body, "\"id\":2") != null);
+    try t.expect(server.pending_notifications.contains(sid));
+
+    server.queueBroadcastNotification("notifications/resources/list_changed");
+    server.queueBroadcastNotification("notifications/resources/list_changed");
+    try t.expectEqual(@as(usize, 2), server.pending_notifications.get(sid).?.items.len);
+    try t.expect(!server.pending_notifications.contains(McpServer.STDIO_SESSION));
+    server.sessions.getPtr(sid).?.session.last_active = 0;
+    server.expireSessions();
+    try t.expect(!server.sessions.contains(sid));
+    try t.expect(!server.pending_notifications.contains(sid));
+    try t.expectEqualStrings(sid, ping.session_id.?);
+    const expired = server.processRequest(
+        \\{"jsonrpc":"2.0","method":"ping","id":3}
+    , sid);
+    defer expired.deinit();
+    try t.expectEqual(@as(u16, 404), expired.status);
+}
+
+test "request arena releases parsing, resource, notification and tool responses" {
+    const t = std.testing;
+    var server = McpServer.init(t.allocator, t.io, 0);
+    defer server.deinit();
+    var entry: tools.DocumentEntry = .{
+        .doc = .init(t.allocator, 1, "/tmp/fixture", &.{}),
+        .db = .init(t.allocator, t.io),
+    };
+    defer entry.doc.deinit();
+    defer entry.db.deinit();
+    try server.store.put(&entry);
+    defer _ = server.store.remove(1);
+
+    const initialized = server.processRequest(
+        \\{"jsonrpc":"2.0","method":"initialize","id":1}
+    , null);
+    defer initialized.deinit();
+    const cases = [_]struct { request: []const u8, expected: []const u8 }{
+        .{ .request = "{", .expected = "Parse error" },
+        .{ .request = "{\"method\":\"notifications/initialized\"}", .expected = "" },
+        .{ .request = "{\"method\":\"roots/list\",\"id\":2}", .expected = "file:///tmp/fixture" },
+        .{ .request = "{\"method\":\"resources/list\",\"id\":3}", .expected = "phora://doc/1" },
+        .{ .request = "{\"method\":\"resources/read\",\"id\":4,\"params\":{\"uri\":\"phora://doc/1\"}}", .expected = "fixture" },
+        .{ .request = "{\"method\":\"tools/call\",\"id\":5,\"params\":{\"name\":\"list_documents\",\"arguments\":{}}}", .expected = "structuredContent" },
+    };
+    for (cases) |case| {
+        const response = server.processRequest(case.request, initialized.session_id);
+        defer response.deinit();
+        if (case.expected.len == 0) {
+            try t.expectEqual(@as(u16, 202), response.status);
+            try t.expectEqual(@as(usize, 0), response.body.len);
+        } else {
+            try t.expect(std.mem.find(u8, response.body, case.expected) != null);
+        }
+    }
+    try t.expect(server.store.lifetime.tryLock(t.io));
+    server.store.lifetime.unlock(t.io);
+}
+
+test "request arena release while background publication and resource readers share the server" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "server-fixture.bin", .data = &.{ 0xc0, 3, 0x5f, 0xd6 } });
+    var server = McpServer.init(t.allocator, t.io, 0);
+    defer server.deinit();
+    const initialized = server.processRequest("{\"method\":\"initialize\",\"id\":1}", null);
+    defer initialized.deinit();
+    const sid = initialized.session_id.?;
+    const read =
+        \\{"id":2,"method":"resources/read","params":{"uri":"phora://doc/1"}}
+    ;
+
+    const Reader = struct {
+        fn run(mcp: *McpServer, id: []const u8, done: *std.atomic.Value(u32)) void {
+            for (0..24) |_| {
+                const response = mcp.processRequest(read, id);
+                defer response.deinit();
+                // Readers can see either side of publication or close, never
+                // the worker's partially populated document.
+                if (std.mem.find(u8, response.body, "server-fixture.bin") == null and
+                    std.mem.find(u8, response.body, "document not found") == null) return;
+                const list = mcp.processRequest("{\"method\":\"resources/list\",\"id\":3}", id);
+                defer list.deinit();
+                if (std.mem.find(u8, list.body, "\"resources\":[") == null) return;
+            }
+            _ = done.fetchAdd(1, .monotonic);
+        }
+    };
+    var done = std.atomic.Value(u32).init(0);
+    var readers: std.Io.Group = .init;
+    defer readers.cancel(t.io);
+    for (0..4) |_| readers.concurrent(t.io, Reader.run, .{ &server, sid, &done }) catch Reader.run(&server, sid, &done);
+
+    {
+        const path = try tmp.dir.realPathFileAlloc(t.io, "server-fixture.bin", t.allocator);
+        defer t.allocator.free(path);
+        const request = try json.stringify(t.allocator, .{
+            .id = 4,
+            .method = "tools/call",
+            .params = .{ .name = "load_binary", .arguments = .{
+                .path = path,
+                .options = .{ .background = true, .arch = "arm64", .base = 4096, .entry = 4096 },
+            } },
+        });
+        defer t.allocator.free(request);
+        const pending = server.processRequest(request, sid);
+        defer pending.deinit();
+        try t.expect(std.mem.find(u8, pending.body, "\"analysis_status\":\"pending\"") != null);
+    }
+    try server.store.background_jobs.await(t.io);
+    const ready = server.processRequest(read, sid);
+    defer ready.deinit();
+    const closed = server.processRequest(
+        \\{"id":5,"method":"tools/call","params":{"name":"close_document","arguments":{"doc_id":1}}}
+    , sid);
+    defer closed.deinit();
+    try readers.await(t.io);
+    try t.expectEqual(@as(u32, 4), done.load(.monotonic));
+    try t.expect(std.mem.find(u8, closed.body, "\"closed\":true") != null);
+    try t.expect(std.mem.find(u8, ready.body, "server-fixture.bin") != null);
 }

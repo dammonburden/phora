@@ -55,11 +55,11 @@ pub fn parseLiteral(s: []const u8) ?i64 {
 pub fn formatLiteralAlloc(allocator: std.mem.Allocator, v: i64, hex: bool) ![]u8 {
     if (hex) {
         if (v < 0) {
-            return std.fmt.allocPrint(allocator, "-0x{x}", .{@as(u64, @intCast(-v))});
+            return allocator.print("-0x{x}", .{@as(u64, @intCast(-v))});
         }
-        return std.fmt.allocPrint(allocator, "0x{x}", .{@as(u64, @intCast(v))});
+        return allocator.print("0x{x}", .{@as(u64, @intCast(v))});
     }
-    return std.fmt.allocPrint(allocator, "{d}", .{v});
+    return allocator.print("{d}", .{v});
 }
 
 fn isIdentifierByte(c: u8) bool {
@@ -70,7 +70,7 @@ fn isIdentifierByte(c: u8) bool {
 pub fn containsVariable(expression: []const u8, variable: []const u8) bool {
     if (variable.len == 0) return false;
     var cursor: usize = 0;
-    while (std.mem.indexOfPos(u8, expression, cursor, variable)) |pos| {
+    while (std.mem.findPos(u8, expression, cursor, variable)) |pos| {
         const end = pos + variable.len;
         if ((pos == 0 or !isIdentifierByte(expression[pos - 1])) and
             (end == expression.len or !isIdentifierByte(expression[end]))) return true;

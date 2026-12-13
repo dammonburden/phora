@@ -386,21 +386,21 @@ test "evidence: tiny mapped Mach-O keeps data separate and exposes instruction e
         const execution = compact_blocks[0].object.get("execution").?;
         try testing.expectEqual(@as(i64, 2), execution.object.get("emitted_steps").?.integer);
         try testing.expectEqual(@as(i64, 0), execution.object.get("opaque_steps").?.integer);
-        try testing.expect(std.mem.indexOf(u8, execution.object.get("text").?.string, "w0@") != null);
-        try testing.expect(std.mem.indexOf(u8, execution.object.get("text").?.string, "return to") != null);
+        try testing.expect(std.mem.find(u8, execution.object.get("text").?.string, "w0@") != null);
+        try testing.expect(std.mem.find(u8, execution.object.get("text").?.string, "return to") != null);
         try testing.expect(!context.object.contains("disasm"));
         const bytes = try call(ctx, "read_bytes", .{ .address = entry_address, .length = 8, .encoding = "hex_compact" });
         try testing.expectEqualStrings(if (value == 0) "00008052c0035fd6" else "40058052c0035fd6", bytes.object.get("hex").?.string);
         try testing.expectEqual(@as(i64, if (value == 0) 512 else 4608), bytes.object.get("file_offset").?.integer);
         const cfg = try call(ctx, "get_cfg", .{ .function_address = entry_address, .include_disassembly = true });
         const cfg_text = try json.stringify(a, cfg);
-        try testing.expect(std.mem.indexOf(u8, cfg_text, "\"mov\"") != null);
-        try testing.expect(std.mem.indexOf(u8, cfg_text, "\"ret\"") != null);
+        try testing.expect(std.mem.find(u8, cfg_text, "\"mov\"") != null);
+        try testing.expect(std.mem.find(u8, cfg_text, "\"ret\"") != null);
         const pack = try call(ctx, "get_semantic_slice", .{ .addresses = entry_address, .view = "pack", .scope = "function" });
         const pack_text = try json.stringify(a, pack);
         try testing.expect(!pack.object.get("instruction_evidence_truncated").?.bool);
-        try testing.expect(std.mem.indexOf(u8, pack_text, "instruction evidence") != null);
-        try testing.expect(std.mem.indexOf(u8, pack_text, "mov") != null);
+        try testing.expect(std.mem.find(u8, pack_text, "instruction evidence") != null);
+        try testing.expect(std.mem.find(u8, pack_text, "mov") != null);
         const coverage = pack.object.get("instruction_coverage").?.array.items;
         try testing.expectEqual(@as(usize, 1), coverage.len);
         try testing.expect(coverage[0].object.get("complete").?.bool);
@@ -431,7 +431,7 @@ test "evidence: tiny mapped Mach-O keeps data separate and exposes instruction e
             }
         }
 
-        const project_path = try std.fs.path.join(a, &.{ std.fs.path.dirname(path).?, "state.phora" });
+        const project_path = try std.Io.Dir.path.join(a, &.{ std.Io.Dir.path.dirname(path).?, "state.phora" });
         _ = try call(ctx, "save_project", .{ .path = project_path });
         _ = try call(ctx, "load_project", .{ .path = project_path });
         const restored = store.get(2).?;
@@ -469,7 +469,7 @@ test "evidence: tiny mapped Mach-O keeps data separate and exposes instruction e
         const changed_data = fixture(43);
         try tmp.dir.writeFile(testing.io, .{ .sub_path = "tiny", .data = &changed_data });
         const reloaded = try call(ctx, "load_project", .{ .path = project_path });
-        try testing.expect(std.mem.indexOf(u8, reloaded.object.get("warning").?.string, "source binary has changed") != null);
+        try testing.expect(std.mem.find(u8, reloaded.object.get("warning").?.string, "source binary has changed") != null);
         try testing.expectEqual(@as(usize, 0), store.get(3).?.doc.linker_function_starts.len);
         _ = try call(ctx, "close_document", .{ .doc_id = 3 });
         _ = try call(ctx, "close_document", .{ .doc_id = 1 });
@@ -603,7 +603,7 @@ test "semantics: instruction effects paginate below the MCP response cap" {
         if (covered < data.len) {
             try testing.expect(result.object.get("partial").?.bool);
             try testing.expectEqualStrings("output_budget", result.object.get("stop_reason").?.string);
-            const next = try std.fmt.allocPrint(a, "0x{x}", .{0x1000 + covered});
+            const next = try a.print("0x{x}", .{0x1000 + covered});
             try testing.expectEqualStrings(next, result.object.get("next_address").?.string);
         } else try testing.expect(!result.object.get("partial").?.bool);
     }
@@ -650,7 +650,7 @@ test "evidence: Thumb predication and i386 bytes agree across MCP views" {
         try testing.expectEqual(@as(i64, @intCast(case.count)), decoded_count);
         const pack = try call(ctx, "get_semantic_slice", .{ .addresses = 4096, .view = "pack", .scope = "function" });
         const text = pack.object.get("text").?.string;
-        try testing.expect(std.mem.indexOf(u8, text, if (std.mem.eql(u8, case.arch, "arm32")) "if eq, flags unchanged" else "inc eax") != null);
+        try testing.expect(std.mem.find(u8, text, if (std.mem.eql(u8, case.arch, "arm32")) "if eq, flags unchanged" else "inc eax") != null);
     }
 }
 
@@ -741,7 +741,7 @@ test "evidence: large IR pages preserve every cached statement and variable" {
         const cached = store.get(1).?.db.getCachedIR(4096).?;
         try testing.expect(cached.variables.len > 0);
         for (stmts, 0..) |stmt, i| {
-            const expected = try std.fmt.allocPrint(a, "0x{x}", .{cached.statements[statements + i].address});
+            const expected = try a.print("0x{x}", .{cached.statements[statements + i].address});
             try testing.expectEqualStrings(expected, stmt.object.get("address").?.string);
         }
         for (vars, 0..) |v, i| try testing.expectEqualStrings(cached.variables[variables + i].name, v.object.get("name").?.string);
@@ -1064,7 +1064,7 @@ test "evidence: BL plus opaque ARM64 slots preserve bytes without inventing cont
         try testing.expectEqual(@as(i64, if (is_opaque) 7 else 0), coverage.object.get("decode_gaps").?.integer);
         try testing.expectEqual(!is_opaque, coverage.object.get("decode_complete").?.bool);
         const text = try json.stringify(a, pack);
-        try testing.expectEqual(is_opaque, std.mem.indexOf(u8, text, "unsupported decode") != null);
+        try testing.expectEqual(is_opaque, std.mem.find(u8, text, "unsupported decode") != null);
         try testing.expectEqual(@as(i64, if (is_opaque) 1 else 0), pack.object.get("unknowns").?.integer);
     }
 }
@@ -1135,5 +1135,5 @@ test "disassembly rejects end ranges instead of silently using a default length"
     const params = try std.json.parseFromSlice(std.json.Value, a, "{\"doc_id\":1,\"start\":4096,\"end\":4100}", .{});
     const r = try tools.dispatch(ctx, "disassemble_range", params.value);
     try testing.expect(r.is_error);
-    try testing.expect(std.mem.indexOf(u8, r.json_response, "byte_length = end_exclusive - start") != null);
+    try testing.expect(std.mem.find(u8, r.json_response, "byte_length = end_exclusive - start") != null);
 }

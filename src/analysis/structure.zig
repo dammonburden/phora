@@ -207,7 +207,7 @@ fn copyNeighborIndices(
 /// dom[i] = bitset of blocks that dominate i. Computed iteratively until
 /// fixed point. For function-sized CFGs (<10k blocks) the O(n^2 * iter)
 /// cost is irrelevant.
-const BitSet = std.DynamicBitSetUnmanaged;
+const BitSet = std.bit_set.Dynamic;
 
 fn computeDominators(
     allocator: std.mem.Allocator,

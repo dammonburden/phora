@@ -16,6 +16,9 @@ const types = @import("types.zig");
 const json = @import("util/json.zig");
 const Database = @import("store/database.zig").Database;
 const xref_mod = @import("analysis/xref.zig");
+const load_pool = @import("analysis/load_pool.zig");
+const ContextCache = @import("analysis/context_cache.zig").ContextCache;
+const keywords = @import("analysis/keywords.zig");
 const macho = @import("loaders/macho.zig");
 const elf_loader = @import("loaders/elf.zig");
 const pe_loader = @import("loaders/pe.zig");
@@ -60,7 +63,7 @@ pub const ToolDef = struct {
 pub const tool_definitions = [_]ToolDef{
     .{
         .name = "load_binary",
-        .description = "Load one or more binary files (Mach-O, ELF, PE, APK/ZIP, raw). APK/ZIP archives are auto-extracted and every native lib inside is loaded as a separate document. Pass a single path or an array of paths. Max 500 MiB per file; for FAT/universal binaries use options.fat_arch to pick a slice. Auto-detects PBP (PSP) and PSX-EXE (PS1) in addition to listed formats. Encrypted PBP modules (DATA.PSP not a plain ELF) load with a note instead of failing — disassembly is skipped. After loading, call `get_binary_context` next; it auto-dispatches full enumeration vs guided exploration. Response includes `format`/`arch`/`entry_point`/`stats`. Optional fields appear when relevant: `runtime` (e.g. `j2objc`, `bun`, `electron` — when an embedded runtime adapter fires), `bundle_size` (when ZIP/APK auto-extracted), `large_binary:true` + `file_size_mb` (for binaries >50 MB).",
+        .description = "Load one binary or an ordered batch of paths. Supported formats include Mach-O, ELF, PE, PBP, PSX-EXE, raw and ZIP/APK. The per-file limit is 500 MiB. Set options.fat_arch to select a universal slice. Each native archive member becomes a document. A batch keeps archive member results nested under that input. Use options.analysis=false for a mapped preview or options.background=true for a single local binary. Call get_binary_context with the returned doc_id. If analysis_status is pending, repeat the suggested call until the context is ready.",
         .input_schema =
         \\{
         \\  "type": "object",
@@ -84,7 +87,12 @@ pub const tool_definitions = [_]ToolDef{
         \\        "analysis": {
         \\          "type": "boolean",
         \\          "default": true,
-        \\          "description": "Run analysis after loading"
+        \\          "description": "Use false to keep a mapped document with a doc_id and skip analysis. File bytes, segments and loader metadata remain available."
+        \\        },
+        \\        "background": {
+        \\          "type": "boolean",
+        \\          "default": false,
+        \\          "description": "Single file only. Return a preview and doc_id while indexing. Poll get_binary_context until analysis_status is no longer pending."
         \\        },
         \\        "fat_arch": {
         \\          "type": "string",
@@ -1355,6 +1363,15 @@ pub const DocumentEntry = struct {
     /// Built lazily on first call_graph/callees_of request.
     call_index: ?std.AutoHashMap(u64, []const u64) = null,
     call_index_mutex: std.Io.Mutex = .init,
+    context_cache: ContextCache = .{},
+    // An embedded image's data may be a sub-slice of the original allocation.
+    backing: ?[]const u8 = null,
+    source: ?SourceIdentity = null,
+    background: bool = false,
+    // Storage for generated names and annotations. These strings outlive
+    // a tool call even when the input JSON is immediately reclaimed.
+    retained: ?std.heap.ArenaAllocator = null,
+
     rebase_parent: ?*DocumentEntry = null,
     rebase_parent_id: ?u64 = null,
     rebase_delta: i128 = 0,
@@ -1368,6 +1385,68 @@ pub const DocumentEntry = struct {
     /// and close_document must free it. Some paths (e.g. rebased views) own
     /// only the path; others own both.
     owns_path: bool = true,
+    /// load_project only: owns every string the restored document keeps (segment, section,
+    /// procedure and import names, string values, annotations). The parsed project JSON lives
+    /// in the request arena and is freed when the call returns, so these are copied here.
+    project_strings: ?std.heap.ArenaAllocator = null,
+
+    pub fn image(self: *const DocumentEntry) *const types.Document {
+        return &(self.rebase_parent orelse self).doc;
+    }
+
+    fn sourceKey(self: *const DocumentEntry) ?SourceKey {
+        return .{ .path = self.doc.path, .identity = self.source orelse return null, .mapped_only = self.doc.mapped_only };
+    }
+
+    fn keep(self: *DocumentEntry) Allocator {
+        if (self.retained == null) self.retained = std.heap.ArenaAllocator.init(self.db.allocator);
+        return self.retained.?.allocator();
+    }
+};
+
+const SourceIdentity = struct {
+    inode: std.Io.File.INode,
+    size: u64,
+    mtime: std.Io.Timestamp,
+    ctime: std.Io.Timestamp,
+    options: types.LoadOptions,
+
+    fn init(stat: std.Io.File.Stat, opts: types.LoadOptions) SourceIdentity {
+        return .{ .inode = stat.inode, .size = stat.size, .mtime = stat.mtime, .ctime = stat.ctime, .options = opts };
+    }
+};
+
+// The key borrows the path until the entry is removed. A mapped preview,
+// a previous revision on disk and an indexed document may all coexist.
+const SourceKey = struct {
+    path: []const u8,
+    identity: SourceIdentity,
+    mapped_only: bool,
+
+    const HashContext = struct {
+        pub fn hash(_: @This(), key: SourceKey) u64 {
+            return std.hash.Wyhash.hash(0, key.path);
+        }
+
+        pub fn eql(_: @This(), left: SourceKey, right: SourceKey) bool {
+            return left.mapped_only == right.mapped_only and
+                std.mem.eql(u8, left.path, right.path) and std.meta.eql(left.identity, right.identity);
+        }
+    };
+};
+
+/// Only the immutable preview is visible until an index is complete. The
+/// worker owns the actual entry, including when a client closes it early.
+const Pending = struct {
+    path: []const u8,
+    preview: []const u8,
+    source: SourceIdentity,
+    failure: ?[]const u8 = null,
+
+    fn deinit(self: Pending, a: Allocator) void {
+        a.free(self.path);
+        a.free(self.preview);
+    }
 };
 
 /// Manages all loaded documents. The MCP server holds one of these.
@@ -1375,28 +1454,76 @@ pub const DocumentStore = struct {
     allocator: Allocator,
     io: std.Io,
     documents: std.AutoHashMap(u64, *DocumentEntry),
+    sources: std.HashMapUnmanaged(SourceKey, *DocumentEntry, SourceKey.HashContext, std.hash_map.default_max_load_percentage) = .empty,
+    rebased_views: usize = 0,
+    pending: std.AutoHashMapUnmanaged(u64, Pending) = .empty,
+    background_jobs: std.Io.Group = .init,
+    pool: load_pool.Pool,
+    // Equal paths serialize from deduplication through publication. Never
+    // hold the document map lock during a read, analysis or worker wait.
+    path_locks: [256]std.Io.Mutex = @splat(.init),
     next_id: u64,
     mutex: std.Io.Mutex,
+    /// Document lifetime guard. `get()` hands out raw entry pointers, so every tool call holds
+    /// this shared for its whole duration and close_document (the only path that frees a
+    /// published entry) takes it exclusively: a close waits for in-flight calls, and no call can
+    /// see an entry freed under it. Only dispatch takes the lock. A close uses
+    /// tryLock to keep other requests moving and reports busy after close_wait_ms.
+    lifetime: std.Io.RwLock,
 
     pub fn init(allocator: Allocator, io: std.Io) DocumentStore {
         return .{
             .allocator = allocator,
             .io = io,
             .documents = std.AutoHashMap(u64, *DocumentEntry).init(allocator),
+            .pool = load_pool.Pool.init(configured_workers, runtime.footprintBytes),
             .mutex = .init,
+            .lifetime = .init,
             .next_id = 1,
         };
     }
 
     pub fn deinit(self: *DocumentStore) void {
-        // v7.15.0 B1 pass 1: load handlers now allocate DocumentEntry/Doc/DB
-        // and their backing data from `self.allocator` instead of the per-
-        // request arena. We DON'T tear down individual entries here yet
-        // because some load paths (ZIP extraction, raw byte slices into
-        // parent buffers, load_project string aliasing into the parsed JSON)
-        // still reference memory the doc doesn't own; pass 2 will track an
-        // owns_data flag and walk per-entry. Process exit reclaims the GPA.
+        self.background_jobs.await(self.io) catch {};
+        var pending_it = self.pending.valueIterator();
+        while (pending_it.next()) |job| job.deinit(self.allocator);
+        self.pending.deinit(self.allocator);
+        self.sources.deinit(self.allocator);
+        var loaded = self.documents.valueIterator();
+        while (loaded.next()) |slot| {
+            // Tests can register borrowed entries. Only tear down entries
+            // whose backing buffers were adopted by a loader.
+            if (slot.*.backing != null or slot.*.project_strings != null or slot.*.rebase_parent != null)
+                teardownDocumentEntry(self.allocator, slot.*);
+        }
         self.documents.deinit();
+    }
+
+    /// Callers hold the shared lifetime lock. Sort after releasing the
+    /// map mutex so publication order cannot affect document selection.
+    pub fn snapshot(self: *DocumentStore, allocator: Allocator) ![]*DocumentEntry {
+        const docs = blk: {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            break :blk try self.snapshotLocked(allocator);
+        };
+        sortById(docs);
+        return docs;
+    }
+
+    fn snapshotLocked(self: *DocumentStore, allocator: Allocator) ![]*DocumentEntry {
+        const docs = try allocator.alloc(*DocumentEntry, self.documents.count());
+        var iter = self.documents.valueIterator();
+        for (docs) |*doc| doc.* = iter.next().?.*;
+        return docs;
+    }
+
+    fn sortById(docs: []*DocumentEntry) void {
+        std.mem.sort(*DocumentEntry, docs, {}, struct {
+            fn less(_: void, left: *DocumentEntry, right: *DocumentEntry) bool {
+                return left.doc.id < right.doc.id;
+            }
+        }.less);
     }
 
     pub fn nextId(self: *DocumentStore) u64 {
@@ -1410,7 +1537,18 @@ pub const DocumentStore = struct {
     pub fn put(self: *DocumentStore, entry: *DocumentEntry) !void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
+        if (entry.background and !self.pending.contains(entry.doc.id)) return error.Canceled;
+        // Reserve both tables before publishing either entry. Keys borrow
+        // document storage, so they must disappear before teardown.
+        if (self.documents.contains(entry.doc.id)) return error.DuplicateDocument;
+        if (entry.sourceKey()) |key| {
+            if (self.sources.contains(key)) return error.DuplicateDocument;
+            try self.sources.ensureUnusedCapacity(self.allocator, 1);
+        }
         try self.documents.put(entry.doc.id, entry);
+        if (entry.sourceKey()) |key| self.sources.putAssumeCapacityNoClobber(key, entry);
+        if (entry.rebase_parent != null) self.rebased_views += 1;
+        if (self.pending.fetchRemove(entry.doc.id)) |old| old.value.deinit(self.allocator);
     }
 
     pub fn get(self: *DocumentStore, doc_id: u64) ?*DocumentEntry {
@@ -1419,11 +1557,21 @@ pub const DocumentStore = struct {
         return self.documents.get(doc_id);
     }
 
-    pub fn remove(self: *DocumentStore, doc_id: u64) bool {
+    fn take(self: *DocumentStore, doc_id: u64) ?*DocumentEntry {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        const removed = self.documents.remove(doc_id);
-        return removed;
+        const removed = self.documents.fetchRemove(doc_id) orelse return null;
+        const entry = removed.value;
+        if (entry.sourceKey()) |key| {
+            const unlinked = self.sources.remove(key);
+            std.debug.assert(unlinked);
+        }
+        if (entry.rebase_parent != null) self.rebased_views -= 1;
+        return entry;
+    }
+
+    pub fn remove(self: *DocumentStore, doc_id: u64) bool {
+        return self.take(doc_id) != null;
     }
 };
 
@@ -1448,6 +1596,19 @@ pub const ToolContext = struct {
     /// When non-null, handlers may emit progress events via `emitProgress`. When
     /// null, all `emitProgress` calls are zero-cost no-ops (clients must opt in).
     progress_token: ?[]const u8 = null,
+
+    /// A foreground batch worker records publication in its own stack frame.
+    /// The submitting thread queues one notification pair after joining.
+    batch_added: ?*bool = null,
+
+    fn documentAdded(self: ToolContext) void {
+        if (self.batch_added) |flag| {
+            flag.* = true;
+            return;
+        }
+        self.queueNotification("notifications/tools/list_changed");
+        self.queueNotification("notifications/resources/list_changed");
+    }
 
     /// Queue a notification to be sent after the current response.
     /// Uses the McpServer's queueNotification through an opaque pointer to avoid
@@ -1504,6 +1665,39 @@ pub const ToolResult = struct {
 
 /// Dispatch a tool call by name. Returns JSON response string.
 pub fn dispatch(ctx: ToolContext, method: []const u8, params: std.json.Value) ToolError!ToolResult {
+    // See DocumentStore.lifetime: shared for every tool, exclusive for close_document.
+    if (eql(method, "close_document")) {
+        // tryLock never queues as a waiting writer, so a slow call (a 200 s export) or a stuck
+        // one can never make every other request wait behind this close. Poll briefly; if
+        // calls are still running, report busy instead of blocking the server.
+        if (!acquireCloseLock(ctx)) return closeBusyResult(ctx);
+        defer ctx.store.lifetime.unlock(ctx.io);
+        return dispatchInner(ctx, method, params);
+    }
+    ctx.store.lifetime.lockSharedUncancelable(ctx.io);
+    defer ctx.store.lifetime.unlockShared(ctx.io);
+    return dispatchInner(ctx, method, params);
+}
+
+/// How long close_document waits for in-flight tool calls before answering "busy".
+const close_wait_ms: i64 = 10_000;
+
+fn acquireCloseLock(ctx: ToolContext) bool {
+    const pause: std.Io.Clock.Duration = .{ .raw = .fromMilliseconds(10), .clock = .awake };
+    const deadline = runtime.awakeMillis(ctx.io) + close_wait_ms;
+    while (true) {
+        if (ctx.store.lifetime.tryLock(ctx.io)) return true;
+        if (runtime.awakeMillis(ctx.io) >= deadline) return false;
+        pause.sleep(ctx.io) catch return false;
+    }
+}
+
+fn closeBusyResult(ctx: ToolContext) ToolError!ToolResult {
+    const resp = json.errorResponse(ctx.allocator, "close_document", "busy: other tool calls are still running (a document is freed only when no call can be using it). Retry close_document in a few seconds.", 0) catch return ToolError.OutOfMemory;
+    return .{ .json_response = resp, .is_error = true };
+}
+
+fn dispatchInner(ctx: ToolContext, method: []const u8, params: std.json.Value) ToolError!ToolResult {
     const result: ToolResult = if (eql(method, "load_binary"))
         try handleLoadBinary(ctx, params)
     else if (eql(method, "list_documents"))
@@ -1560,10 +1754,8 @@ pub fn dispatch(ctx: ToolContext, method: []const u8, params: std.json.Value) To
         try handleGetDependencyGraph(ctx, params)
     else if (eql(method, "suggest_names"))
         try handleSuggestNames(ctx, params)
-    else if (eql(method, "get_remake_frontier"))
-        try handleGetRemakeFrontier(ctx, params)
-    else if (eql(method, "get_binary_context"))
-        try handleGetBinaryContext(ctx, params)
+    else if (eql(method, "get_remake_frontier") or eql(method, "get_binary_context"))
+        try cachedContext(ctx, method, params)
     else if (eql(method, "get_semantic_slice"))
         try handleGetSemanticSlice(ctx, params)
     else if (eql(method, "get_hardening_report"))
@@ -1611,8 +1803,7 @@ fn eql(a: []const u8, b: []const u8) bool {
 /// starting index into the indirect symbol table. Each entry in the indirect symbol
 /// table is a 4-byte index into the symbol table. We look up the symbol name and
 /// register it at the stub address via db.addSymbol.
-fn registerStubSymbols(allocator: std.mem.Allocator, data: []const u8, doc: *const types.Document, db: *Database) void {
-    _ = allocator;
+fn registerStubSymbols(data: []const u8, doc: *const types.Document, db: *Database) !void {
     if (data.len < 4) return;
 
     // Determine if FAT binary and find the Mach-O slice
@@ -1741,7 +1932,7 @@ fn registerStubSymbols(allocator: std.mem.Allocator, data: []const u8, doc: *con
             const address = readU64Swap(data, offset + 8, needs_swap);
             if (index >= strings.len or address == 0) continue;
             const name = std.mem.sliceTo(strings[index..], 0);
-            if (name.len > 0) db.addSymbol(address, name) catch {};
+            if (name.len > 0) try db.addSymbol(address, name);
         }
     }
 
@@ -1786,7 +1977,7 @@ fn registerStubSymbols(allocator: std.mem.Allocator, data: []const u8, doc: *con
                 while (n_strx + name_len < strsize and strtab[n_strx + name_len] != 0) : (name_len += 1) {}
                 if (name_len > 0) {
                     const name = strtab[n_strx .. n_strx + name_len];
-                    db.addSymbol(stub_addr, name) catch {};
+                    try db.addSymbol(stub_addr, name);
                 }
             }
         }
@@ -1850,28 +2041,6 @@ fn parseArchString(s: []const u8) ?types.Arch {
     return null;
 }
 
-/// v7.9.0 K.4: parse `options.{arch, fat_arch, entry, base}` from MCP params.
-/// Sets `doc.arch` and the corresponding fields on `out_opts`. Used by all
-/// 3 load_binary handlers to share parsing logic.
-fn parseLoadOptions(params: std.json.Value, doc: *types.Document, out_opts: *types.LoadOptions) void {
-    const param_opts = getObject(params, "options") orelse return;
-    if (getString(param_opts, "arch")) |arch_str| {
-        if (parseArchString(arch_str)) |a| {
-            doc.arch = a;
-            out_opts.arch = a;
-        }
-    }
-    if (getString(param_opts, "fat_arch")) |fat_str| {
-        if (parseArchString(fat_str)) |a| out_opts.fat_arch = a;
-    }
-    if (getInt(param_opts, "entry")) |e| {
-        if (e >= 0) out_opts.entry = @intCast(e);
-    }
-    if (getInt(param_opts, "base")) |b| {
-        if (b >= 0) out_opts.base = @intCast(b);
-    }
-}
-
 /// Create a single synthetic "raw" segment spanning the entire file for raw-format
 /// v7.8.4: when a PBP container's embedded module isn't ELF (it's an encrypted
 /// PSP module — `~PSP` or `PSAR` magic), the load technically succeeds but
@@ -1893,6 +2062,7 @@ fn pbpEncryptedHint(blob: []const u8) ?[]const u8 {
 /// with the same mental model as formatted binaries — no need for special-case logic.
 fn synthesizeRawSegment(allocator: Allocator, doc: *types.Document, data: []const u8) !void {
     const sections = try allocator.alloc(types.Section, 1);
+    errdefer allocator.free(sections);
     sections[0] = .{
         .name = "raw",
         .start = 0,
@@ -1932,14 +2102,14 @@ fn finalizeRawDocument(
     arch_override: types.Arch,
     entry_override: ?u64,
     base_override: ?u64,
-) void {
+) !void {
     const id = doc.id;
     const path = doc.path;
     doc.* = types.Document.init(allocator, id, path, data);
     doc.format = .raw;
     doc.arch = arch_override;
     if (entry_override) |e| doc.entry_point = e;
-    synthesizeRawSegment(allocator, doc, data) catch {};
+    try synthesizeRawSegment(allocator, doc, data);
     // base_override: if provided, shift the synthesized segment's start to base.
     if (base_override) |b| {
         if (doc.segments.len > 0) {
@@ -1974,6 +2144,7 @@ fn synthesizePsxExeSegments(
     doc.entry_point = pc0;
 
     const sections = try allocator.alloc(types.Section, 1);
+    errdefer allocator.free(sections);
     sections[0] = .{
         .name = ".text",
         .start = t_addr,
@@ -1994,9 +2165,14 @@ fn synthesizePsxExeSegments(
     doc.segments = segments;
 }
 
-/// Extract native binaries (.so, .dylib, .dll) from a ZIP/APK and load each.
-/// Returns a batch response JSON, or null if no binaries found.
-fn extractBinariesFromZip(ctx: ToolContext, zip_path: []const u8, data: []const u8, params: std.json.Value, _: i64) ?[]const u8 {
+const ArchiveReport = struct {
+    body: []const u8,
+    success: bool,
+};
+
+/// Return the member results together, including when this archive is one
+/// input in a larger batch. A failed member never hides a successful one.
+fn extractBinariesFromZip(ctx: ToolContext, zip_path: []const u8, data: []const u8, params: std.json.Value, budget: *LoadBudget) !ArchiveReport {
     var items = std.array_list.Managed(json.BatchItem).init(ctx.allocator);
     var entries_scanned: u32 = 0;
     var skipped_compression: u32 = 0;
@@ -2051,12 +2227,22 @@ fn extractBinariesFromZip(ctx: ToolContext, zip_path: []const u8, data: []const 
             continue;
         }
 
-        // Get file data — decompress if needed
+        if (uncompressed_size > MAX_BINARY_SIZE or overMemoryBudget(ctx.allocator) != null) {
+            items.append(.{ .input = name, .success = false, .err = "archive member exceeds load budget", .time_ms = 0 }) catch {};
+            break;
+        }
+        var temporary: ?[]u8 = null;
+        defer if (temporary) |buf| ctx.store.allocator.free(buf);
+        // Get file data and release decompression scratch after the entry is copied.
         var file_data: []const u8 = undefined;
         if (compression == 8) {
             // Deflate: decompress using std.compress.flate
             const compressed = data[data_start .. data_start + compressed_size];
-            const decompressed = ctx.allocator.alloc(u8, uncompressed_size) catch continue;
+            const decompressed = ctx.store.allocator.alloc(u8, uncompressed_size) catch {
+                items.append(.{ .input = name, .success = false, .err = "out of memory expanding archive member" }) catch {};
+                break;
+            };
+            temporary = decompressed;
             var comp_stream: std.Io.Reader = .fixed(compressed);
             var out_writer: std.Io.Writer = .fixed(decompressed);
             var decompressor: std.compress.flate.Decompress = .init(&comp_stream, .raw, &.{});
@@ -2079,33 +2265,43 @@ fn extractBinariesFromZip(ctx: ToolContext, zip_path: []const u8, data: []const 
         }
 
         // Build a virtual path: "apk_path!/entry_name"
-        const virtual_path = std.fmt.allocPrint(ctx.allocator, "{s}!/{s}", .{ zip_path, name }) catch continue;
+        const virtual_path = ctx.allocator.print("{s}!/{s}", .{ zip_path, name }) catch continue;
+        if (overMemoryBudget(ctx.allocator)) |msg| {
+            items.append(.{ .input = virtual_path, .success = false, .err = msg, .time_ms = 0 }) catch {};
+            break; // stop expanding: the libraries loaded so far stay usable
+        }
 
         // Load it via the normal single-binary path
         const item_start = timestampMs(ctx.io);
-        const result = loadSingleBinaryFromData(ctx, virtual_path, file_data, params);
+        const owned = temporary orelse ctx.store.allocator.dupe(u8, file_data) catch {
+            items.append(.{ .input = virtual_path, .success = false, .err = "out of memory copying archive member" }) catch {};
+            break;
+        };
+        temporary = null;
+        const result = loadArchiveMember(ctx, virtual_path, owned, params, budget);
         const item_elapsed = timestampMs(ctx.io) - item_start;
 
         if (result) |result_json| {
-            items.append(.{ .input = virtual_path, .success = true, .result = result_json, .time_ms = item_elapsed }) catch {};
-        } else |_| {
-            items.append(.{ .input = virtual_path, .success = false, .err = "load failed", .time_ms = item_elapsed }) catch {};
+            try items.append(.{ .input = virtual_path, .success = true, .result = result_json, .time_ms = item_elapsed });
+        } else |err| {
+            try items.append(.{ .input = virtual_path, .success = false, .err = loadFailure(ctx, err).message, .time_ms = item_elapsed });
+            if (err == error.BudgetExceeded or err == error.OutOfMemory) break;
         }
     }
 
     if (items.items.len == 0) {
-        const diag = std.fmt.allocPrint(ctx.allocator, "ZIP/APK contains {d} entries: {d} non-native extensions, {d} unsupported compression, {d} decompression failed, {d} unrecognized binary format. No loadable native binaries (.so/.dylib/.dll/.exe) found.", .{ entries_scanned, skipped_non_native, skipped_compression, skipped_decompress, skipped_format }) catch "no native binaries found in ZIP/APK";
-        var err_items = std.array_list.Managed(json.BatchItem).init(ctx.allocator);
-        err_items.append(.{ .input = zip_path, .success = false, .err = diag, .time_ms = 0 }) catch {};
-        return json.batchResponse(ctx.allocator, err_items.items) catch null;
+        const diag = ctx.allocator.print("ZIP/APK contains {d} entries: {d} non-native extensions, {d} unsupported compression, {d} decompression failed, {d} unrecognized binary format. No loadable native binaries (.so/.dylib/.dll/.exe) found.", .{ entries_scanned, skipped_non_native, skipped_compression, skipped_decompress, skipped_format }) catch "no native binaries found in ZIP/APK";
+        try items.append(.{ .input = zip_path, .success = false, .err = diag });
     }
-
-    return json.batchResponse(ctx.allocator, items.items) catch null;
+    const success = for (items.items) |item| {
+        if (!item.success) break false;
+    } else true;
+    return .{ .body = try json.batchResponse(ctx.allocator, items.items), .success = success };
 }
 
 fn hasSoVersion(name: []const u8) bool {
     // Match libfoo.so.1, libfoo.so.1.2.3, etc.
-    if (std.mem.indexOf(u8, name, ".so.")) |_| return true;
+    if (std.mem.find(u8, name, ".so.")) |_| return true;
     return false;
 }
 
@@ -2131,8 +2327,8 @@ const NativeFileWriter = struct {
 
     pub fn print(self: NativeFileWriter, comptime fmt: []const u8, args: anytype) !void {
         var stack_buf: [4096]u8 = undefined;
-        const rendered = std.fmt.bufPrint(&stack_buf, fmt, args) catch {
-            const allocated = try std.fmt.allocPrint(std.heap.page_allocator, fmt, args);
+        const rendered = std.mem.print(&stack_buf, fmt, args) catch {
+            const allocated = try std.heap.page_allocator.print(fmt, args);
             defer std.heap.page_allocator.free(allocated);
             try self.writeAll(allocated);
             return;
@@ -2177,9 +2373,70 @@ fn getString(params: std.json.Value, key: []const u8) ?[]const u8 {
     };
 }
 
-/// Get an integer field. Accepts: integer, float (truncated), or string
-/// (decimal "123" or hex "0x1234" or "0X1234"). This is the key leniency
-/// point — LLMs frequently send doc_id as "1" or addresses as "0x100000960".
+/// Physical memory budget for loads. PHORA_MAX_RSS_MB defaults to half of
+/// physical RAM. A null value disables the cap.
+pub var memory_budget_bytes: ?u64 = null;
+// Tests sometimes supply a single-thread arena as the store allocator.
+var configured_workers: usize = if (builtin.is_test) 1 else load_pool.default_workers;
+
+pub fn configureLoadWorkers(env: ?[]const u8) void {
+    configured_workers = load_pool.workerLimit(env);
+}
+
+pub fn configureMemoryBudget(env_mb: ?[]const u8) void {
+    if (env_mb) |text| {
+        if (std.fmt.parseInt(u64, std.mem.trim(u8, text, " "), 10)) |mb| {
+            memory_budget_bytes = if (mb == 0) null else mb *| (1024 * 1024);
+            return;
+        } else |_| {}
+    }
+    memory_budget_bytes = if (runtime.physicalMemoryBytes()) |phys| phys / 2 else null;
+}
+
+/// Non-null (a message) when the process footprint is at or over the budget.
+fn overMemoryBudget(allocator: Allocator) ?[]const u8 {
+    const budget = memory_budget_bytes orelse return null;
+    const used = runtime.footprintBytes() orelse return null;
+    if (used < budget) return null;
+    const gib = 1024.0 * 1024.0 * 1024.0;
+    return allocator.print("memory budget reached: Phora is using {d:.1} GB of its {d:.1} GB budget, so nothing more was loaded. Close documents you no longer need (list_documents, then close_document), then retry. The budget is PHORA_MAX_RSS_MB (default: half of physical RAM; 0 disables it).", .{ @as(f64, @floatFromInt(used)) / gib, @as(f64, @floatFromInt(budget)) / gib }) catch "memory budget reached; close documents you no longer need";
+}
+
+fn memoryBudgetResult(ctx: ToolContext, input: []const u8, msg: []const u8) ToolError!ToolResult {
+    const resp = json.errorResponse(ctx.allocator, input, msg, 0) catch return ToolError.OutOfMemory;
+    return .{ .json_response = resp, .is_error = true };
+}
+
+/// Why `path` must not be opened, or null when it is a regular file (or does not exist yet: the
+/// open that follows reports that). Opening a FIFO for reading blocks until a writer appears, and
+/// device files can produce unbounded input.
+fn nonRegularFileReason(io: std.Io, path: []const u8) ?[]const u8 {
+    const st = std.Io.Dir.cwd().statFile(io, path, .{}) catch return null;
+    return switch (st.kind) {
+        .file => null,
+        .directory => "is a directory",
+        .named_pipe => "is a named pipe (FIFO); reading it would block until a writer appears",
+        .character_device, .block_device => "is a device file, not a binary",
+        .unix_domain_socket => "is a socket",
+        else => "is not a regular file",
+    };
+}
+
+/// Clamp a count or limit to the range from min through maxInt(T).
+fn clampArg(comptime T: type, v: i64, min: T) T {
+    if (v <= @as(i64, @intCast(min))) return min;
+    return std.math.cast(T, v) orelse std.math.maxInt(T);
+}
+
+/// Non-negative integer field as u64; null when missing, negative or not a number. Use this
+/// instead of `@intCast(getInt(...))`, which panics (safe builds) or is UB (ReleaseSmall) on a
+/// negative value in a hand-edited or corrupted project file.
+fn getU64(params: std.json.Value, key: []const u8) ?u64 {
+    const v = getInt(params, key) orelse return null;
+    return std.math.cast(u64, v);
+}
+
+/// Accept integers, truncated floats and decimal or hexadecimal strings.
 fn getInt(params: std.json.Value, key: []const u8) ?i64 {
     if (params != .object) return null;
     const val = params.object.get(key) orelse return null;
@@ -2190,11 +2447,18 @@ fn getInt(params: std.json.Value, key: []const u8) ?i64 {
 fn coerceToInt(val: std.json.Value) ?i64 {
     return switch (val) {
         .integer => |i| i,
-        .float => |f| @intFromFloat(f),
+        // @intFromFloat panics/is UB on NaN, inf or out-of-range values (e.g. an LLM passing 1e30).
+        .float => |f| if (std.math.isFinite(f) and f >= -9223372036854775808.0 and f < 9223372036854775808.0) @as(i64, @intFromFloat(f)) else null,
         .string => |s| parseIntLenient(s),
         .number_string => |s| parseIntLenient(s),
         else => null,
     };
+}
+
+/// Parse a decimal length, saturating at maxInt(usize). Callers must check
+/// len <= input.len - pos to avoid overflow when computing the end offset.
+inline fn decimalStep(acc: usize, digit_char: u8) usize {
+    return acc *| 10 +| @as(usize, digit_char - '0');
 }
 
 /// Parse a string as an integer, accepting decimal ("123"), hex ("0x1abc"),
@@ -2220,7 +2484,8 @@ pub fn parseIntLenient(s: []const u8) ?i64 {
                 '_' => continue, // allow underscores
                 else => return null,
             };
-            result = result *% 16 +% digit;
+            result = std.math.mul(u64, result, 16) catch return null;
+            result = std.math.add(u64, result, digit) catch return null;
         }
         return @bitCast(result);
     }
@@ -2233,18 +2498,22 @@ pub fn parseIntLenient(s: []const u8) ?i64 {
         start = 1;
     }
 
-    // Decimal
-    var result: i64 = 0;
+    // Decimal. Like hex, the full u64 range is accepted and bit-cast (addresses >= 2^63);
+    // anything beyond it is rejected instead of silently wrapping.
+    var magnitude: u64 = 0;
     for (ts[start..]) |c| {
         if (c >= '0' and c <= '9') {
-            result = result * 10 + @as(i64, c - '0');
+            magnitude = std.math.mul(u64, magnitude, 10) catch return null;
+            magnitude = std.math.add(u64, magnitude, c - '0') catch return null;
         } else if (c == '_' or c == ',') {
             continue; // allow separators
         } else {
             return null;
         }
     }
-    return if (negative) -result else result;
+    if (!negative) return @bitCast(magnitude);
+    if (magnitude > @as(u64, 1) << 63) return null;
+    return @bitCast(0 -% magnitude);
 }
 
 /// Get a boolean field. Accepts: bool, integer (0/1), or string ("true"/"false"/"yes"/"no"/"1"/"0").
@@ -2296,14 +2565,14 @@ fn matchesMultiPattern(value: []const u8, pattern: []const u8, case_insensitive:
     }
 
     // Check for pipe-separated OR patterns
-    if (std.mem.indexOf(u8, pattern, "|") == null) {
-        return std.mem.indexOf(u8, match_value, pattern) != null;
+    if (std.mem.find(u8, pattern, "|") == null) {
+        return std.mem.find(u8, match_value, pattern) != null;
     }
     var rest: []const u8 = pattern;
     while (rest.len > 0) {
-        const sep_pos = std.mem.indexOf(u8, rest, "|");
+        const sep_pos = std.mem.find(u8, rest, "|");
         const sub = if (sep_pos) |pos| rest[0..pos] else rest;
-        if (sub.len > 0 and std.mem.indexOf(u8, match_value, sub) != null) return true;
+        if (sub.len > 0 and std.mem.find(u8, match_value, sub) != null) return true;
         if (sep_pos) |pos| {
             rest = rest[pos + 1 ..];
         } else break;
@@ -2454,9 +2723,16 @@ fn resolveDocId(ctx: ToolContext, params: std.json.Value) ?u64 {
         var it = ctx.store.documents.iterator();
         while (it.next()) |entry| {
             const path = entry.value_ptr.*.doc.path;
-            const basename = std.fs.path.basename(path);
+            const basename = std.Io.Dir.path.basename(path);
             if (std.mem.eql(u8, basename, name)) {
                 match_id = entry.key_ptr.*;
+                match_count += 1;
+            }
+        }
+        var pending_it = ctx.store.pending.iterator();
+        while (pending_it.next()) |job| {
+            if (eql(std.Io.Dir.path.basename(job.value_ptr.path), name)) {
+                match_id = job.key_ptr.*;
                 match_count += 1;
             }
         }
@@ -2465,10 +2741,11 @@ fn resolveDocId(ctx: ToolContext, params: std.json.Value) ?u64 {
     }
     // Auto-pick when exactly one document is loaded and no doc_id was provided.
     ctx.store.mutex.lockUncancelable(ctx.io);
-    const doc_count = ctx.store.documents.count();
-    if (doc_count == 1) {
+    const doc_count = ctx.store.documents.count() + ctx.store.pending.count();
+    if (doc_count == 1 and (params != .object or !params.object.contains("doc_id"))) {
         var auto_it = ctx.store.documents.keyIterator();
-        const only_id = auto_it.next().?.*;
+        var pending_it = ctx.store.pending.keyIterator();
+        const only_id = if (auto_it.next()) |id| id.* else pending_it.next().?.*;
         ctx.store.mutex.unlock(ctx.io);
         return only_id;
     }
@@ -2491,7 +2768,7 @@ fn resolveDocIdField(ctx: ToolContext, params: std.json.Value, field: []const u8
         var it = ctx.store.documents.iterator();
         while (it.next()) |entry| {
             const path = entry.value_ptr.*.doc.path;
-            const basename = std.fs.path.basename(path);
+            const basename = std.Io.Dir.path.basename(path);
             if (std.mem.eql(u8, basename, name)) {
                 match_id = entry.key_ptr.*;
                 match_count += 1;
@@ -2503,7 +2780,7 @@ fn resolveDocIdField(ctx: ToolContext, params: std.json.Value, field: []const u8
     return null;
 }
 
-fn applyRebaseDelta(addr: u64, delta: i128) u64 {
+pub fn applyRebaseDelta(addr: u64, delta: i128) u64 {
     const result = @as(i128, addr) + delta;
     if (result < 0) return 0;
     return @intCast(@as(u128, @bitCast(result)) & 0xFFFFFFFFFFFFFFFF);
@@ -2566,14 +2843,22 @@ fn docNotFoundErrorFull(ctx: ToolContext, tool_name: []const u8, params: std.jso
         ctx.store.mutex.lockUncancelable(ctx.io);
         var it = ctx.store.documents.iterator();
         while (it.next()) |entry| {
-            const basename = std.fs.path.basename(entry.value_ptr.*.doc.path);
+            const basename = std.Io.Dir.path.basename(entry.value_ptr.*.doc.path);
             if (std.mem.eql(u8, basename, name) and match_count < 32) {
                 match_ids[match_count] = entry.key_ptr.*;
                 match_count += 1;
             }
         }
+        var pending_it = ctx.store.pending.iterator();
+        while (pending_it.next()) |job| {
+            if (match_count < match_ids.len and eql(std.Io.Dir.path.basename(job.value_ptr.path), name)) {
+                match_ids[match_count] = job.key_ptr.*;
+                match_count += 1;
+            }
+        }
         ctx.store.mutex.unlock(ctx.io);
         if (match_count > 1) {
+            std.mem.sort(u64, match_ids[0..match_count], {}, std.sort.asc(u64));
             w.print("Multiple documents named '{s}': use numeric doc_id (", .{name}) catch {};
             for (match_ids[0..match_count], 0..) |id, i| {
                 if (i > 0) w.writeAll(", ") catch {};
@@ -2594,7 +2879,14 @@ fn docNotFoundErrorFull(ctx: ToolContext, tool_name: []const u8, params: std.jso
     while (it2.next()) |entry| {
         if (!first) w.writeAll(", ") catch {};
         first = false;
-        w.print("{d}={s}", .{ entry.key_ptr.*, std.fs.path.basename(entry.value_ptr.*.doc.path) }) catch {};
+        w.print("{d}={s}", .{ entry.key_ptr.*, std.Io.Dir.path.basename(entry.value_ptr.*.doc.path) }) catch {};
+    }
+    var pending = ctx.store.pending.iterator();
+    while (pending.next()) |job| {
+        if (!first) w.writeAll(", ") catch {};
+        first = false;
+        const state: []const u8 = if (job.value_ptr.failure == null) "pending, poll get_binary_context" else "failed, close and retry";
+        w.print("{d}={s} ({s})", .{ job.key_ptr.*, std.Io.Dir.path.basename(job.value_ptr.path), state }) catch {};
     }
     ctx.store.mutex.unlock(ctx.io);
     if (first) w.writeAll("(none)") catch {};
@@ -2664,15 +2956,16 @@ fn scanMipsWriters(
                     @as(i32, @intCast(lo_u16)) - 0x10000
                 else
                     @as(i32, @intCast(lo_u16));
-                const eff: u64 = @intCast(@as(i64, @intCast(hi)) + lo_signed);
+                // 32-bit wrapping sum, like the CPU (hi=0 with a negative lo used to panic).
+                const eff: u64 = @as(u32, @truncate(hi)) +% @as(u32, @bitCast(lo_signed));
                 if (eff == target) {
                     const mnem = switch (op2) {
                         0x28 => "sb",
                         0x29 => "sh",
                         else => "sw",
                     };
-                    const pc = seg_start + @as(u64, @intCast(j));
-                    const rtext = try std.fmt.allocPrint(allocator, "{s} (lui@0x{x})", .{ mnem, seg_start + @as(u64, @intCast(i)) });
+                    const pc = seg_start +% @as(u64, @intCast(j));
+                    const rtext = try allocator.print("{s} (lui@0x{x})", .{ mnem, seg_start +% @as(u64, @intCast(i)) });
                     out.append(.{
                         .address = applyRebaseDelta(pc, delta),
                         .match_text = rtext,
@@ -2713,8 +3006,10 @@ fn scanArm64Writers(
             @as(i64, @intCast(imm_raw)) - (1 << 21)
         else
             @as(i64, @intCast(imm_raw));
-        const pc: u64 = seg_start + @as(u64, @intCast(i));
-        const page: u64 = @intCast(@as(i64, @intCast(pc & ~@as(u64, 0xFFF))) + (sign_ext << 12));
+        const pc: u64 = seg_start +% @as(u64, @intCast(i));
+        // Wrapping, like the hardware: a negative page offset near base 0x0 (e.g. /usr/lib/dyld)
+        // used to panic here in safe builds and was UB in ReleaseSmall.
+        const page: u64 = (pc & ~@as(u64, 0xFFF)) +% @as(u64, @bitCast(sign_ext << 12));
         // Look ahead up to 8 instructions for a str/stur using rd as base.
         var j: usize = i + 4;
         const look_end = @min(i + 4 + 8 * 4, bytes.len);
@@ -2730,11 +3025,11 @@ fn scanArm64Writers(
             const imm12 = (w2 >> 10) & 0xFFF;
             const scale: u64 = if (is_str64) 8 else 4;
             const lo_byte: u64 = @as(u64, imm12) * scale;
-            const eff = page + lo_byte;
+            const eff = page +% lo_byte;
             if (eff == target) {
                 const mnem = if (is_str64) "str (64b)" else "str (32b)";
-                const pc_str = seg_start + @as(u64, @intCast(j));
-                const rtext = try std.fmt.allocPrint(allocator, "{s} (adrp@0x{x})", .{ mnem, pc });
+                const pc_str = seg_start +% @as(u64, @intCast(j));
+                const rtext = try allocator.print("{s} (adrp@0x{x})", .{ mnem, pc });
                 out.append(.{
                     .address = applyRebaseDelta(pc_str, delta),
                     .match_text = rtext,
@@ -2799,12 +3094,12 @@ fn scanX86_64Writers(
             if (inst_end > bytes.len) continue;
             const disp_raw = std.mem.readInt(u32, bytes[disp_off..][0..4], .little);
             const disp_s: i64 = @as(i32, @bitCast(disp_raw));
-            const next_rip: u64 = seg_start + @as(u64, @intCast(inst_end));
-            const eff: u64 = @bitCast(@as(i64, @bitCast(next_rip)) + disp_s);
+            const next_rip: u64 = seg_start +% @as(u64, @intCast(inst_end));
+            const eff: u64 = next_rip +% @as(u64, @bitCast(disp_s)); // wrapping, like the CPU
             if (eff == target) {
                 const mnem = if (rex_w) "mov [rip+disp32], r64" else "mov [rip+disp32], r32";
-                const pc = seg_start + @as(u64, @intCast(i));
-                const rtext = try std.fmt.allocPrint(allocator, "{s} (disp=0x{x})", .{ mnem, disp_raw });
+                const pc = seg_start +% @as(u64, @intCast(i));
+                const rtext = try allocator.print("{s} (disp=0x{x})", .{ mnem, disp_raw });
                 out.append(.{
                     .address = applyRebaseDelta(pc, delta),
                     .match_text = rtext,
@@ -2830,8 +3125,8 @@ fn scanX86_64Writers(
             const eff: u64 = @bitCast(disp_s);
             if (eff == target) {
                 const mnem = if (rex_w) "mov [abs32], r64" else "mov [abs32], r32";
-                const pc = seg_start + @as(u64, @intCast(i));
-                const rtext = try std.fmt.allocPrint(allocator, "{s} (disp=0x{x})", .{ mnem, disp_raw });
+                const pc = seg_start +% @as(u64, @intCast(i));
+                const rtext = try allocator.print("{s} (disp=0x{x})", .{ mnem, disp_raw });
                 out.append(.{
                     .address = applyRebaseDelta(pc, delta),
                     .match_text = rtext,
@@ -2843,20 +3138,18 @@ fn scanX86_64Writers(
     }
 }
 
-/// within the procedure's range, caches the result in entry.call_index, and
-/// returns the slice. Subsequent calls return the cached slice directly.
-fn ensureCalleesCached(entry: *DocumentEntry, db: *Database, proc_entry: u64, allocator: Allocator) []const u64 {
-    // v7.15.1 A1: call_index outlives any single request; it's stored on the
-    // long-lived DocumentEntry and freed by teardownDocumentEntry via
-    // store_alloc. Earlier callers passed `ctx.allocator` (a per-request
-    // arena), so the HashMap and its value slices ended up arena-owned —
-    // which `teardownDocumentEntry` later tried to free with store_alloc,
-    // hitting GPA's "Invalid free" and SIGABRTing on the first close after
-    // a frontier query. We now ignore the passed `allocator` parameter and
-    // always use `entry.db.allocator` (the store-owned long-lived allocator
-    // confirmed by Database.init in handleLoadBinary). The parameter is
-    // retained for signature compatibility with all 9 call sites.
-    _ = allocator;
+/// A sized exact hit wins the containing-procedure search. An unsized entry
+/// may instead belong to an enclosing sized procedure.
+fn calleeRangeOwner(db: *Database, address: u64) ?types.Procedure {
+    if (db.getProcedure(address)) |proc| {
+        if (proc.size != 0) return proc;
+    }
+    return db.getProcedureContaining(address);
+}
+
+/// Only expose immutable, document-owned slices. Reading the map itself
+/// without this mutex could race a resize by a concurrent request.
+fn ensureCalleesCached(entry: *DocumentEntry, db: *Database, proc_entry: u64) ![]const u64 {
     const long_lived = entry.db.allocator;
 
     entry.call_index_mutex.lockUncancelable(entry.db.io);
@@ -2871,32 +3164,31 @@ fn ensureCalleesCached(entry: *DocumentEntry, db: *Database, proc_entry: u64, al
 
     // Build callees for this one procedure by scanning refs_from
     var callees_list = std.array_list.Managed(u64).init(long_lived);
-    const proc = db.getProcedureContaining(proc_entry) orelse {
+    defer callees_list.deinit();
+    const proc = calleeRangeOwner(db, proc_entry) orelse {
         // Cache empty slice so we don't re-scan
         const empty: []const u64 = &.{};
-        entry.call_index.?.put(proc_entry, empty) catch {};
+        try entry.call_index.?.put(proc_entry, empty);
         return empty;
     };
-    const proc_end = proc.entry + @max(proc.size, 256);
+    const proc_end = proc.entry +| @max(proc.size, 256);
 
     // O(log N + K) range query via sorted xref array
     const callee_xrefs = db.xrefs.getRefsFromRange(proc.entry, proc_end);
     for (callee_xrefs) |xref| {
         if (xref.xref_type == .call) {
-            callees_list.append(xref.to) catch {};
+            try callees_list.append(xref.to);
         }
     }
 
-    const callees = callees_list.toOwnedSlice() catch {
-        const empty: []const u64 = &.{};
-        return empty;
-    };
-    entry.call_index.?.put(proc_entry, callees) catch {};
+    const callees = try callees_list.toOwnedSlice();
+    errdefer long_lived.free(callees);
+    try entry.call_index.?.put(proc_entry, callees);
     return callees;
 }
 
 /// Serialize a procedure's analysis to JSON using the writer-based approach.
-fn serializeProcedureJson(allocator: Allocator, proc: types.Procedure, db: *Database, flags: IncludeFlags, call_index: ?std.AutoHashMap(u64, []const u64), doc_id: u64, delta: i128, ir_budget: usize) ![]const u8 {
+fn serializeProcedureJson(allocator: Allocator, proc: types.Procedure, db: *Database, flags: IncludeFlags, callees: []const u64, doc_id: u64, delta: i128, ir_budget: usize) ![]const u8 {
     var buf = std.Io.Writer.Allocating.init(allocator);
     errdefer buf.deinit();
     const w = &buf.writer;
@@ -2913,12 +3205,6 @@ fn serializeProcedureJson(allocator: Allocator, proc: types.Procedure, db: *Data
     }
 
     if (flags.calls) {
-        // Use call_index for callees (C2 fix) — proc.calls is typically empty
-        const callees: []const u64 = if (call_index) |ci|
-            (ci.get(proc.entry) orelse &[_]u64{})
-        else
-            proc.calls;
-
         try w.writeAll(",\"calls\":[");
         for (callees, 0..) |call_addr, i| {
             if (i > 0) try w.writeByte(',');
@@ -3034,10 +3320,6 @@ fn serializeProcedureJson(allocator: Allocator, proc: types.Procedure, db: *Data
             try w.writeAll(",\"confidence\":90,\"source\":\"prologue_scan\"}");
         }
         // Emit call_edge facts from call index
-        const callees: []const u64 = if (call_index) |ci|
-            (ci.get(proc.entry) orelse &[_]u64{})
-        else
-            proc.calls;
         for (callees) |callee_addr| {
             try w.print(",{{\"kind\":\"call_edge\",\"address\":", .{});
             try json.writeAddress(w, proc.entry);
@@ -3045,27 +3327,19 @@ fn serializeProcedureJson(allocator: Allocator, proc: types.Procedure, db: *Data
             try json.writeAddress(w, callee_addr);
             try w.writeAll(",\"confidence\":100,\"source\":\"xref_scan\"}");
         }
-        // Emit string_ref facts from xrefs (not proc.strings_referenced which may be empty)
-        {
-            var xr_it = db.xrefs.refs_from.iterator();
-            while (xr_it.next()) |xr_entry| {
-                const from = xr_entry.key_ptr.*;
-                if (from >= proc.entry and from < proc.entry + @max(proc.size, 1)) {
-                    for (xr_entry.value_ptr.items) |xref| {
-                        if (xref.xref_type == .data_read or xref.xref_type == .string_ref) {
-                            try w.print(",{{\"kind\":\"string_ref\",\"address\":", .{});
-                            try json.writeAddress(w, proc.entry);
-                            try w.writeAll(",\"target\":");
-                            try json.writeAddress(w, xref.to);
-                            try w.writeAll(",\"confidence\":90,\"source\":\"xref_scan\"");
-                            if (db.getString(xref.to)) |s| {
-                                try w.writeAll(",\"name\":");
-                                try json.writeJsonString(w, s.value);
-                            }
-                            try w.writeByte('}');
-                        }
-                    }
+        // References are contiguous in source order, including multiple records at one address.
+        for (db.xrefs.getRefsFromRange(proc.entry, proc.entry +| @max(proc.size, 1))) |xref| {
+            if (xref.xref_type == .data_read or xref.xref_type == .string_ref) {
+                try w.print(",{{\"kind\":\"string_ref\",\"address\":", .{});
+                try json.writeAddress(w, proc.entry);
+                try w.writeAll(",\"target\":");
+                try json.writeAddress(w, xref.to);
+                try w.writeAll(",\"confidence\":90,\"source\":\"xref_scan\"");
+                if (db.getString(xref.to)) |s| {
+                    try w.writeAll(",\"name\":");
+                    try json.writeJsonString(w, s.value);
                 }
+                try w.writeByte('}');
             }
         }
         try w.writeByte(']');
@@ -3513,15 +3787,22 @@ pub const LoadBudget = struct {
     io: std.Io,
     deadline_ms: i64,
     last_phase: []const u8 = "init",
+    background_store: ?*DocumentStore = null,
+    background_id: u64 = 0,
 
     fn check(self: *LoadBudget, phase: []const u8) !void {
         self.last_phase = phase;
+        if (self.background_store) |store| {
+            store.mutex.lockUncancelable(self.io);
+            defer store.mutex.unlock(self.io);
+            if (!store.pending.contains(self.background_id)) return error.Canceled;
+        }
         if (runtime.awakeMillis(self.io) > self.deadline_ms) return error.BudgetExceeded;
     }
 };
 
 /// Common post-load logic shared by all load paths (handleLoadBinary inline,
-/// loadSingleBinary, loadSingleBinaryFromData). entry.doc and entry.db must
+/// doLoad, loadArchiveMember). entry.doc and entry.db must
 /// be fully initialized before calling this.
 ///
 /// `budget` (optional) enforces a deadline. On exceed, returns
@@ -3530,84 +3811,67 @@ pub const LoadBudget = struct {
 fn finalizeLoad(ctx: ToolContext, entry: *DocumentEntry, data: []const u8, budget: ?*LoadBudget) !void {
     // Publication is the final fallible step. Any failure before it must
     // release the unpublished document for single, batch and borrowed-data loads.
-    errdefer {
-        // Container loaders may replace doc.data with a view into this buffer.
-        // Free the owned allocation, rather than its embedded ELF sub-slice.
-        if (entry.owns_data) entry.doc.data = data;
-        teardownDocumentEntry(ctx.store.allocator, entry);
-    }
-    // v7.4.2 F4: progress logging for slow loads. Per feedback_load_timeout
-    // ("Slow loads are OK; empty/timeout responses are not"), the user just
-    // needs to see that work is happening — silence is the bug, not slowness.
+    if (entry.owns_data) entry.backing = data;
+    errdefer teardownDocumentEntry(ctx.store.allocator, entry);
+    // Progress tokens still receive every phase, including fast loads.
     const finalize_start = runtime.awakeMillis(ctx.io);
-    finalizePhaseLog(ctx.io, "finalize_start", finalize_start);
+    runtime.logLoadPhase(ctx.io, "finalize_start", finalize_start);
     // v7.11 W5: emit progress events at each phase boundary. No-op when the
     // tools/call request didn't include _meta.progressToken.
     ctx.emitProgress(1, 6, "parse done; running disassemble");
 
-    // 1. Copy imports with address fixup (address=0 → synthetic unique address)
-    for (entry.doc.imports.items, 0..) |imp, idx| {
-        var fixed_imp = imp;
-        if (fixed_imp.address == 0) {
-            fixed_imp.address = 0xFFFF000000000000 + idx;
-        }
-        entry.db.addImport(fixed_imp) catch {};
-    }
+    try indexLoaderImports(entry);
 
     // 2. Register Mach-O stub symbols (self-guards for non-macho formats).
     // v7.15.0 B1: use the store-backed db allocator so any allocations land in
     // the persistent allocator, not the per-request arena.
     const store_alloc_inner = entry.db.allocator;
-    registerStubSymbols(store_alloc_inner, data, &entry.doc, &entry.db);
-    finalizePhaseLog(ctx.io, "stubs_done", finalize_start);
+    try registerStubSymbols(data, &entry.doc, &entry.db);
+    runtime.logLoadPhase(ctx.io, "stubs_done", finalize_start);
     if (budget) |b| try b.check("stubs_done");
     ctx.emitProgress(2, 6, "disassemble done; detecting strings");
-
-    // 3. Initial xref finalize — build sorted array for O(log N) range queries
-    entry.db.xrefs.finalize();
 
     // 4. Run pipeline.analyzeLean() and merge results (strings, xrefs, procedures).
     // v7.15.0 B1: pipeline runs against store_alloc_inner so the strings/xrefs
     // it returns (and that get merged into entry.doc/entry.db) survive the
     // per-request arena.
-    var analyze_result = pipeline.analyzeLean(store_alloc_inner, ctx.io, &entry.doc, data);
+    // Image offsets are relative to the embedded file for a PBP container.
+    var analyze_result = pipeline.analyzeLean(store_alloc_inner, ctx.io, &entry.doc, entry.doc.data);
     if (analyze_result) |*result| {
         errdefer result.deinit(store_alloc_inner);
-        // Merge strings
-        for (result.strings.items) |s| {
-            entry.doc.strings.append(s) catch {};
-            entry.db.addString(s) catch {};
+        // String values borrow immutable image bytes. Move the list when the
+        // loader hasn't supplied any strings and reserve the address map once.
+        try entry.db.strings.ensureUnusedCapacity(@intCast(result.strings.items.len));
+        for (result.strings.items) |str| try entry.db.addString(str);
+        if (entry.doc.strings.items.len == 0) {
+            entry.doc.strings.deinit();
+            entry.doc.strings = result.strings;
+            result.strings = .init(store_alloc_inner);
+        } else {
+            try entry.doc.strings.appendSlice(result.strings.items);
         }
-        // Reserve before replaying hash-bucket order, avoiding probe clusters.
-        try entry.db.xrefs.mergeFrom(&result.xrefs);
-        // Seed the index before merging to avoid duplicating every loader entry.
-        for (entry.doc.procedures.items) |proc| {
-            entry.db.addProcedure(proc) catch {};
-        }
-        // Add detected procedures to database and document
+        // The pipeline and the database normally share an allocator. Transfer the
+        // index without replaying each edge or keeping a second live copy.
+        try entry.db.xrefs.mergeOwned(&result.xrefs);
+        // The address map also deduplicates loader and detector entries.
+        const n = @max(entry.doc.procedures.items.len, result.procedures.len);
+        try entry.db.procedures.ensureTotalCapacity(@intCast(n));
+        try entry.doc.procedures.ensureTotalCapacity(n);
+        for (entry.doc.procedures.items) |proc| try entry.db.addProcedure(proc);
         for (result.procedures) |dp| {
-            if (entry.db.getProcedure(dp.entry) == null) {
-                const proc = types.Procedure{ .entry = dp.entry, .size = 0, .name = null };
-                entry.db.addProcedure(proc) catch {};
-                entry.doc.procedures.append(proc) catch {};
-            }
-        }
-        // Copy loader procedures into database too
-        for (entry.doc.procedures.items) |proc| {
-            if (entry.db.getProcedure(proc.entry) == null) {
-                entry.db.addProcedure(proc) catch {};
-            }
+            if (entry.db.getProcedure(dp.entry) != null) continue;
+            const proc = types.Procedure{ .entry = dp.entry, .size = 0, .name = null };
+            try entry.db.addProcedure(proc);
+            try entry.doc.procedures.append(proc);
         }
         // v7.15.0 B1 pass 2: free the AnalysisResult's intermediate buffers
         // (strings/xrefs/procedures arrays). The string/xref values were
         // copied by-reference into entry.doc/entry.db, so it's safe to drop
         // the wrapper structures now. Pre-fix this leaked per load.
         result.deinit(store_alloc_inner);
-    } else |_| {
-        // Pipeline failed — non-fatal, continue with loader-only data
-        for (entry.doc.procedures.items) |proc| {
-            entry.db.addProcedure(proc) catch {};
-        }
+    } else |err| {
+        if (err == error.OutOfMemory) return err;
+        // Loader metadata is indexed by the size pass below.
     }
     ctx.emitProgress(3, 6, "strings + procedures done; computing sizes + xrefs");
 
@@ -3628,7 +3892,7 @@ fn finalizeLoad(ctx: ToolContext, entry: *DocumentEntry, data: []const u8, budge
         }
         // Update database with computed sizes
         for (procs) |p| {
-            entry.db.addProcedure(p) catch {};
+            try entry.db.addProcedure(p);
         }
     }
 
@@ -3637,7 +3901,7 @@ fn finalizeLoad(ctx: ToolContext, entry: *DocumentEntry, data: []const u8, budge
     for (entry.doc.procedures.items) |proc| {
         if (proc.name) |name| {
             if (name.len > 0) {
-                entry.db.addSymbol(proc.entry, name) catch {};
+                try entry.db.addSymbol(proc.entry, name);
             }
         }
     }
@@ -3645,7 +3909,7 @@ fn finalizeLoad(ctx: ToolContext, entry: *DocumentEntry, data: []const u8, budge
     // 7. Call index built lazily on first call_graph/callees_of request.
     entry.call_index = null;
 
-    finalizePhaseLog(ctx.io, "merge_done", finalize_start);
+    runtime.logLoadPhase(ctx.io, "merge_done", finalize_start);
     if (budget) |b| try b.check("merge_done");
     ctx.emitProgress(4, 6, "xrefs merged; demangling symbols");
 
@@ -3657,25 +3921,24 @@ fn finalizeLoad(ctx: ToolContext, entry: *DocumentEntry, data: []const u8, budge
     // benefit — dyld and similar shared-cache fragments are the main victims;
     // normal user binaries have <2500 symbols. Names still resolve raw via
     // db.symbols / db.procedures / db.imports.
-    _ = swift_mod.demangleAllSymbols(entry.db.allocator, &entry.db) catch {};
+    _ = swift_mod.demangleAllSymbols(entry.keep(), &entry.db) catch {};
     const symbol_count = entry.db.symbols.count();
     if (symbol_count <= 2500) {
-        demangleAllNativeSymbols(entry.db.allocator, &entry.db);
+        demangleAllNativeSymbols(entry.keep(), &entry.db);
     } else {
-        if (!builtin.is_test) std.debug.print("[phora load] phase=native_demangle_skipped count={d}\n", .{symbol_count});
+        if (runtime.trace_loads) std.debug.print("[phora load] phase=native_demangle_skipped count={d}\n", .{symbol_count});
         // v7.11 W6: surface as a notification/message warning so users see why
         // some C++/Rust mangled names didn't resolve.
         var ctx_buf: [128]u8 = undefined;
-        const ctx_str = std.fmt.bufPrint(&ctx_buf, "{{\"symbol_count\":{d}}}", .{symbol_count}) catch "";
+        const ctx_str = std.mem.print(&ctx_buf, "{{\"symbol_count\":{d}}}", .{symbol_count}) catch "";
         ctx.emitLog("warning", "phora.loader", "native demangler skipped (large symbol table) — names still resolve raw", ctx_str);
     }
-    finalizePhaseLog(ctx.io, "demangle_done", finalize_start);
+    runtime.logLoadPhase(ctx.io, "demangle_done", finalize_start);
     if (budget) |b| try b.check("demangle_done");
     ctx.emitProgress(5, 6, "demangle done; finalizing maturity passes");
 
-    // 9. Final xref finalize (sorted array needs rebuilding after pipeline merge)
-    entry.db.xrefs.sorted_finalized = false;
-    entry.db.xrefs.finalize();
+    // Already finalized on the ownership-transfer path. Only a real merge needs indexing.
+    try entry.db.xrefs.finalizeChecked();
 
     // v7.9.1 Q1.c: generic zero-procs warning. If we ended up with no
     // procedures, no other note, and the format isn't a known container
@@ -3685,15 +3948,14 @@ fn finalizeLoad(ctx: ToolContext, entry: *DocumentEntry, data: []const u8, budge
         entry.doc.format != .zip and entry.doc.format != .pbp and entry.doc.format != .psx_exe)
     {
         // v7.15.0 B1: doc-owned note allocates from the persistent allocator.
-        entry.doc.note = std.fmt.allocPrint(
-            store_alloc_inner,
+        entry.doc.note = entry.keep().print(
             "Loaded with arch={s} but found zero procedures. Likely arch mismatch — try options.arch=… (e.g. mips32, x86_64, arm64) or check file format.",
             .{entry.doc.arch.toString()},
         ) catch null;
         // v7.11 W6: also emit as a warning notification so the user sees it
         // streamed live, not just in the response body.
         var arch_ctx_buf: [64]u8 = undefined;
-        const arch_ctx = std.fmt.bufPrint(&arch_ctx_buf, "{{\"arch\":\"{s}\"}}", .{entry.doc.arch.toString()}) catch "";
+        const arch_ctx = std.mem.print(&arch_ctx_buf, "{{\"arch\":\"{s}\"}}", .{entry.doc.arch.toString()}) catch "";
         ctx.emitLog("warning", "phora.loader", "zero procedures detected after analysis — likely arch mismatch", arch_ctx);
     }
 
@@ -3703,31 +3965,29 @@ fn finalizeLoad(ctx: ToolContext, entry: *DocumentEntry, data: []const u8, budge
         ctx.emitLog("warning", "phora.loader", "PBP module is encrypted — disassembly skipped", "");
     }
 
-    // 10. Store entry and queue notification
-    ctx.store.put(entry) catch return error.OutOfMemory;
-    ctx.queueNotification("notifications/tools/list_changed");
-    // v7.16 W5: loaded docs are exposed as `phora://doc/{id}` resources, so the
-    // resource list changed too — tell clients or their view goes stale.
-    ctx.queueNotification("notifications/resources/list_changed");
-    finalizePhaseLog(ctx.io, "finalize_done", finalize_start);
-    ctx.emitProgress(6, 6, "load complete");
-}
+    entry.doc.runtime_matches = strings_mod.runtimeMatches(&entry.doc);
+    if (budget) |b| try b.check("index_done");
 
-/// v7.4.2 F4 — phase logger used by finalizeLoad. Same format as the
-/// pipeline.zig version: "[phora load] phase=X elapsed=Yms".
-inline fn finalizePhaseLog(io: std.Io, name: []const u8, start_ms: i64) void {
-    if (builtin.is_test) return;
-    const elapsed = runtime.awakeMillis(io) - start_ms;
-    std.debug.print("[phora load] phase={s} elapsed={d}ms\n", .{ name, elapsed });
+    try ctx.store.put(entry);
+    ctx.documentAdded();
+    runtime.logLoadPhase(ctx.io, "finalize_done", finalize_start);
+    ctx.emitProgress(6, 6, "load complete");
 }
 
 fn invalidLoadOptions(params: std.json.Value) ?[]const u8 {
     if (params != .object) return "load_binary arguments must be an object";
-    for ([_][]const u8{ "arch", "base", "entry", "fat_arch", "analysis", "budget_ms" }) |key| {
-        if (params.object.contains(key)) return "load_binary option is misplaced at top level; move arch/base/entry/fat_arch/analysis/budget_ms under options, for example {path:...,options:{arch:arm64,base:4096,entry:4096}}";
+    for ([_][]const u8{ "arch", "base", "entry", "fat_arch", "analysis", "budget_ms", "background" }) |key| {
+        if (params.object.contains(key)) return "load_binary option is misplaced at top level. Move arch/base/entry/fat_arch/analysis/background/budget_ms under options, for example {path:...,options:{arch:arm64,base:4096,entry:4096}}";
     }
     if (params.object.get("options")) |opts| {
         if (opts != .object) return "load_binary options must be an object";
+        for ([_][]const u8{ "analysis", "background" }) |key| if (opts.object.get(key)) |value| {
+            if (value != .bool) return "options.analysis and options.background must be booleans";
+        };
+        if (getBool(opts, "background") orelse false) {
+            if (!(getBool(opts, "analysis") orelse true)) return "background requires analysis to be enabled";
+            if (getArray(params, "path") != null) return "background expects one file, use a path array for parallel batch loads";
+        }
         for ([_][]const u8{ "arch", "fat_arch" }) |key| if (opts.object.get(key)) |value| {
             if (value != .string or parseArchString(value.string) == null) return "unsupported options.arch or options.fat_arch; use arm64, arm32, x86_64, x86, or mips32";
         };
@@ -3738,621 +3998,588 @@ fn invalidLoadOptions(params: std.json.Value) ?[]const u8 {
     return null;
 }
 
+const LoadOutcome = struct {
+    result: ?[]const u8 = null,
+    message: ?[]const u8 = null,
+    archive: ?ArchiveReport = null,
+    already_loaded: bool = false,
+
+    fn fail(message: []const u8) LoadOutcome {
+        return .{ .message = message };
+    }
+
+    fn ok(payload: []const u8) LoadOutcome {
+        return .{ .result = payload };
+    }
+};
+
 fn handleLoadBinary(ctx: ToolContext, params: std.json.Value) ToolError!ToolResult {
     const start = timestampMs(ctx.io);
-    if (invalidLoadOptions(params)) |message| {
-        const resp = json.errorResponse(ctx.allocator, "load_binary", message, 0) catch return ToolError.OutOfMemory;
-        return .{ .json_response = resp, .is_error = true };
-    }
-    // v7.11 W5: announce phase 0/6 immediately so the client sees activity even
-    // before the file open. Subsequent phases fire from inside finalizeLoad.
-    ctx.emitProgress(0, 6, "load_binary started — opening file");
-
-    // Support batch loading: path can be a string or array of strings
-    if (getArray(params, "path")) |path_arr| {
-        var items = std.array_list.Managed(json.BatchItem).init(ctx.allocator);
-        for (path_arr.array.items) |pv| {
-            if (pv == .string) {
-                const item_start = timestampMs(ctx.io);
-                const single_result = loadSingleBinary(ctx, pv.string, params);
-                const item_elapsed = timestampMs(ctx.io) - item_start;
-                if (single_result) |result_json| {
-                    items.append(.{ .input = pv.string, .success = true, .result = result_json, .time_ms = item_elapsed }) catch {};
-                } else |_| {
-                    items.append(.{ .input = pv.string, .success = false, .err = "load failed", .time_ms = item_elapsed }) catch {};
-                }
-            }
-        }
-        const resp = json.batchResponse(ctx.allocator, items.items) catch return ToolError.OutOfMemory;
-        return .{ .json_response = resp };
-    }
-
-    const path = getString(params, "path") orelse {
-        const resp = json.errorResponse(ctx.allocator, "load_binary", "missing required parameter: path", 0) catch return ToolError.OutOfMemory;
-        return .{ .json_response = resp, .is_error = true };
-    };
-
-    // v7.13.0 B8 — `dyld_shared_cache:<image>` URI form. Extracts the named
-    // image from the system shared cache and loads
-    // it as a normal Mach-O document.
-    if (std.mem.startsWith(u8, path, "dyld_shared_cache:")) {
-        const image_name = path["dyld_shared_cache:".len..];
-        if (image_name.len == 0) {
-            const resp = json.errorResponse(ctx.allocator, path, "dyld_shared_cache: requires an image name (e.g. 'Foundation')", 0) catch return ToolError.OutOfMemory;
-            return .{ .json_response = resp, .is_error = true };
-        }
-        // v7.15.0 B1: extract the image with store_alloc so its path/data
-        // buffers outlive the per-request arena and become owned by the doc.
-        const store_alloc = ctx.store.allocator;
-        const extracted = dyld_cache.loadImage(store_alloc, ctx.io, image_name) catch |err| {
-            const reason: []const u8 = switch (err) {
-                error.UnknownCachePath => "dyld shared cache file not found at /System/Cryptexes/OS/System/Library/dyld/dyld_shared_cache_arm64e (or legacy path) — only arm64e system caches are supported",
-                error.UnsupportedMagic => "cache header magic not recognized (only `dyld_v1` is supported; macOS 14+)",
-                error.TruncatedHeader => "dyld cache header is truncated or unreadable",
-                error.ImagesTableNotFound => "dyld cache header has no images table at the expected offset (format drift?)",
-                error.ImageNotFound => "image not found in cache — pass either a basename like 'Foundation' or full install path",
-                error.ImageSpansSubcaches => "image spans into a subcache file (.01 / .02) — not supported in this release; ship in v7.14",
-                error.Truncated => "extracted image is empty or exceeds 200 MiB after packing — try a smaller framework, or use `nm -gU` and `otool -L` directly on the cache file for libSystem-class megaliths",
-                error.OutOfMemory => "out of memory while extracting image",
-                error.OpenFailed => "failed to open the dyld shared cache file (permission denied?)",
-                error.ReadFailed => "I/O error reading the dyld shared cache",
-            };
-            const resp = json.errorResponse(ctx.allocator, path, reason, 0) catch return ToolError.OutOfMemory;
-            return .{ .json_response = resp, .is_error = true };
-        };
-
-        // (store_alloc declared above)
-        const doc_id = ctx.store.nextId();
-        const entry = store_alloc.create(DocumentEntry) catch return ToolError.OutOfMemory;
-        entry.* = .{
-            .doc = types.Document.init(store_alloc, doc_id, extracted.path, extracted.data),
-            .db = Database.init(store_alloc, ctx.io),
-        };
-
-        var dc_load_opts = types.LoadOptions{};
-        parseLoadOptions(params, &entry.doc, &dc_load_opts);
-
-        // Parse via the macho loader directly. The extracted slice is a
-        // standard Mach-O image. Loader uses store_alloc so its outputs
-        // (segments, etc.) outlive the request arena.
-        entry.doc = macho.parse(store_alloc, doc_id, extracted.path, extracted.data, dc_load_opts) catch {
-            const resp = json.errorResponse(ctx.allocator, path, "extracted image failed Mach-O parse — possible cache format drift", 0) catch return ToolError.OutOfMemory;
-            return .{ .json_response = resp, .is_error = true };
-        };
-
-        var dc_budget = LoadBudget{ .io = ctx.io, .deadline_ms = start + 600_000 };
-        finalizeLoad(ctx, entry, extracted.data, &dc_budget) catch {
-            const resp = json.errorResponse(ctx.allocator, path, "extracted image loaded but analysis pipeline failed", 0) catch return ToolError.OutOfMemory;
-            return .{ .json_response = resp, .is_error = true };
-        };
-
-        ctx.store.put(entry) catch return ToolError.OutOfMemory;
-        const result_json = json.serializeDocumentInfo(ctx.allocator, entry.doc) catch return ToolError.OutOfMemory;
-        const elapsed = timestampMs(ctx.io) - start;
-        const resp = json.successResponse(ctx.allocator, path, result_json, elapsed) catch return ToolError.OutOfMemory;
-        return .{ .json_response = resp };
-    }
-
-    // Dedup: if a document with this path is already loaded, return its existing doc_id.
-    {
-        ctx.store.mutex.lockUncancelable(ctx.io);
-        defer ctx.store.mutex.unlock(ctx.io);
-        var dedup_it = ctx.store.documents.valueIterator();
-        while (dedup_it.next()) |entry_ptr| {
-            if (std.mem.eql(u8, entry_ptr.*.doc.path, path)) {
-                const existing = entry_ptr.*;
-                const result_json = json.serializeDocumentInfo(ctx.allocator, existing.doc) catch return ToolError.OutOfMemory;
-                const elapsed = timestampMs(ctx.io) - start;
-                const resp = json.successResponse(ctx.allocator, path, result_json, elapsed) catch return ToolError.OutOfMemory;
-                // v7.11 W6: surface dedup as an info-level notification.
-                ctx.emitLog("info", "phora.loader", "load_binary: path already loaded — returning existing doc_id", "");
-                return .{ .json_response = resp };
-            }
-        }
-    }
-
-    // Read the binary file.
-    const file = std.Io.Dir.cwd().openFile(ctx.io, path, .{}) catch {
-        const err_msg = std.fmt.allocPrint(ctx.allocator, "cannot open '{s}': file not found or permission denied", .{path}) catch "cannot open file";
-        const resp = json.errorResponse(ctx.allocator, path, err_msg, 0) catch return ToolError.OutOfMemory;
-        return .{ .json_response = resp, .is_error = true };
-    };
-    defer file.close(ctx.io);
-
-    // Check file size — cap at MAX_BINARY_SIZE
-    const single_stat = file.stat(ctx.io) catch null;
-    const single_file_size: u64 = if (single_stat) |s| s.size else 0;
-    if (single_file_size > MAX_BINARY_SIZE) {
-        const err_msg = std.fmt.allocPrint(ctx.allocator, "binary too large ({d}MB, max {d}MB). For FAT/universal binaries, use options.fat_arch to select one architecture slice.", .{ single_file_size / (1024 * 1024), MAX_BINARY_SIZE / (1024 * 1024) }) catch "binary too large";
-        const resp = json.errorResponse(ctx.allocator, path, err_msg, 0) catch return ToolError.OutOfMemory;
-        return .{ .json_response = resp, .is_error = true };
-    }
-
-    // v7.15.0 B1: data buffer + path string + doc/db go on the long-lived
-    // store allocator so they outlive the per-request arena. This is what
-    // lets close_document actually free a doc later (pass 2).
-    const store_alloc = ctx.store.allocator;
-    const data = readNativeFileToEndAlloc(file, ctx.io, store_alloc, MAX_BINARY_SIZE) catch |err| {
-        const err_msg = std.fmt.allocPrint(ctx.allocator, "cannot read '{s}': {s}", .{ path, @errorName(err) }) catch "file too large or read error";
-        const resp = json.errorResponse(ctx.allocator, path, err_msg, 0) catch return ToolError.OutOfMemory;
-        return .{ .json_response = resp, .is_error = true };
-    };
-    const stored_path = store_alloc.dupe(u8, path) catch return ToolError.OutOfMemory;
-
-    // Create document and database (store_alloc).
-    const doc_id = ctx.store.nextId();
-    const entry = store_alloc.create(DocumentEntry) catch return ToolError.OutOfMemory;
-    entry.* = .{
-        .doc = types.Document.init(store_alloc, doc_id, stored_path, data),
-        .db = Database.init(store_alloc, ctx.io),
-    };
-
-    // Parse options. v7.9.0 K.4/K.5: shared parser handles arch + aliases,
-    // fat_arch, and the new `entry` / `base` raw-binary overrides.
-    var load_opts = types.LoadOptions{};
-    parseLoadOptions(params, &entry.doc, &load_opts);
-    if (getObject(params, "options")) |param_opts| {
-        if (getObject(param_opts, "analysis")) |_| {} else if (getString(param_opts, "analysis")) |_| {} else {
-            // analysis defaults to true already
-        }
-    }
-
-    // v7.4.3 F3: parse options.budget_ms (ms wall-clock cap on the analysis pipeline).
-    // Default 600_000 = 10 min for large binaries. Set to 0 or omit to disable.
-    var budget_ms_value: i64 = 600_000;
-    if (getObject(params, "options")) |param_opts| {
-        if (getInt(param_opts, "budget_ms")) |bm| {
-            if (bm > 0) budget_ms_value = bm;
-        }
-    }
-    var load_budget = LoadBudget{ .io = ctx.io, .deadline_ms = start + budget_ms_value };
-
-    // Detect format and parse with appropriate loader
-    const format = detectFormat(data);
-    const opts = load_opts;
-
-    switch (format) {
-        .macho => {
-            entry.doc = macho.parse(store_alloc, doc_id, stored_path, data, opts) catch {
-                const resp = json.errorResponse(ctx.allocator, path, "failed to parse Mach-O", 0) catch return ToolError.OutOfMemory;
-                return .{ .json_response = resp, .is_error = true };
-            };
-        },
-        .elf => {
-            entry.doc = elf_loader.parse(store_alloc, doc_id, stored_path, data, opts) catch {
-                const resp = json.errorResponse(ctx.allocator, path, "failed to parse ELF", 0) catch return ToolError.OutOfMemory;
-                return .{ .json_response = resp, .is_error = true };
-            };
-        },
-        .pe => {
-            entry.doc = pe_loader.parse(store_alloc, doc_id, stored_path, data, opts) catch {
-                const resp = json.errorResponse(ctx.allocator, path, "failed to parse PE", 0) catch return ToolError.OutOfMemory;
-                return .{ .json_response = resp, .is_error = true };
-            };
-        },
-        .zip => {
-            // APK/ZIP: find .so/.dylib/.dll inside, load each as separate document
-            if (extractBinariesFromZip(ctx, path, data, params, start)) |resp| {
-                return .{ .json_response = resp };
-            }
-            // No binaries found — load as raw
-            entry.doc = types.Document.init(store_alloc, doc_id, stored_path, data);
-            entry.doc.format = .zip;
-        },
-        .pbp => {
-            // PBP container: extract ELF from section 6 (DATA.PSP)
-            // Header: magic(4) + version(4) + 8 section offsets (8 * u32)
-            // [0]=PARAM.SFO [1]=ICON0 [2]=ICON1 [3]=PIC0 [4]=PIC1
-            // [5]=SND0 [6]=DATA.PSP [7]=DATA.PSAR
-            if (data.len >= 40) {
-                const elf_offset = std.mem.readInt(u32, data[32..36], .little); // offset[6]
-                const raw_end = std.mem.readInt(u32, data[36..40], .little); // offset[7]
-                const elf_end = if (raw_end > elf_offset) raw_end else @as(u32, @intCast(@min(data.len, std.math.maxInt(u32))));
-                if (elf_offset < elf_end and elf_end <= data.len) {
-                    const elf_data = data[elf_offset..elf_end];
-                    if (elf_loader.isElf(elf_data)) {
-                        entry.doc = elf_loader.parse(store_alloc, doc_id, stored_path, elf_data, opts) catch {
-                            const resp = json.errorResponse(ctx.allocator, path, "failed to parse ELF from PBP", 0) catch return ToolError.OutOfMemory;
-                            return .{ .json_response = resp, .is_error = true };
-                        };
-                    } else {
-                        entry.doc = types.Document.init(store_alloc, doc_id, stored_path, data);
-                        entry.doc.format = .pbp;
-                        entry.doc.note = pbpEncryptedHint(elf_data);
-                    }
-                } else {
-                    entry.doc = types.Document.init(store_alloc, doc_id, stored_path, data);
-                    entry.doc.format = .pbp;
-                }
-            } else {
-                entry.doc = types.Document.init(store_alloc, doc_id, stored_path, data);
-                entry.doc.format = .pbp;
-            }
-        },
-        .psx_exe => {
-            entry.doc = types.Document.init(store_alloc, doc_id, stored_path, data);
-            entry.doc.format = .psx_exe;
-            synthesizePsxExeSegments(store_alloc, &entry.doc, data) catch {};
-            // Honor explicit overrides if the user passed them.
-            if (load_opts.entry) |e| entry.doc.entry_point = e;
-        },
-        .raw => {
-            // v7.9.0 K.2: route through finalizeRawDocument so the arch set
-            // from options (above) is preserved instead of clobbered by
-            // Document.init()'s arm64 default.
-            finalizeRawDocument(store_alloc, &entry.doc, data, entry.doc.arch, load_opts.entry, load_opts.base);
-        },
-    }
-
-    finalizeLoad(ctx, entry, data, &load_budget) catch |err| {
-        if (err == error.BudgetExceeded) {
-            // finalizeLoad already discarded the unpublished entry.
-            const elapsed_ms = timestampMs(ctx.io) - start;
-            const err_msg = std.fmt.allocPrint(
-                ctx.allocator,
-                "load_binary exceeded budget {d}ms after phase={s} (elapsed {d}ms); partial state discarded. Increase options.budget_ms.",
-                .{ budget_ms_value, load_budget.last_phase, elapsed_ms },
-            ) catch "load_binary exceeded budget";
-            const resp = json.errorResponse(ctx.allocator, path, err_msg, 0) catch return ToolError.OutOfMemory;
-            return .{ .json_response = resp, .is_error = true };
-        }
-        return ToolError.OutOfMemory;
-    };
-
-    // Build result JSON — use database stats which now have real data
-    const base_result = json.serializeDocumentInfo(ctx.allocator, entry.doc) catch return ToolError.OutOfMemory;
-    const single_is_large = single_file_size > 50 * 1024 * 1024;
-    const result_json = if (single_is_large)
-        std.fmt.allocPrint(ctx.allocator, "{s},\"large_binary\":true,\"file_size_mb\":{d}{s}", .{ base_result[0 .. base_result.len - 1], single_file_size / (1024 * 1024), "}" }) catch return ToolError.OutOfMemory
-    else
-        base_result;
+    if (invalidLoadOptions(params)) |message| return loadError(ctx, "load_binary", message, 0);
+    ctx.emitProgress(0, 6, "opening binary");
+    if (getArray(params, "path")) |paths| return loadBatch(ctx, params, paths.array.items);
+    const path = getString(params, "path") orelse return loadError(ctx, "load_binary", "missing required parameter: path", 0);
+    const outcome = doLoad(ctx, path, params, null, start) catch |err| loadFailure(ctx, err);
     const elapsed = timestampMs(ctx.io) - start;
-    const resp = json.successResponse(ctx.allocator, path, result_json, elapsed) catch return ToolError.OutOfMemory;
-    return .{ .json_response = resp };
+    if (outcome.message) |message| return loadError(ctx, path, message, elapsed);
+    if (outcome.archive) |response| return .{ .json_response = response.body };
+    return .{ .json_response = json.successResponse(ctx.allocator, path, outcome.result.?, elapsed) catch return ToolError.OutOfMemory };
 }
 
-/// Load a single binary with fast analysis and return the result JSON string.
-/// This runs the same pipeline as the single-path handler: parse → streaming decode →
-/// detect procedures → compute sizes → build call index → detect strings.
-fn loadSingleBinary(ctx: ToolContext, path: []const u8, params: std.json.Value) ![]const u8 {
-    const start_b = timestampMs(ctx.io);
-    // v7.14.1 A4: handle the `dyld_shared_cache:` URI prefix BEFORE falling
-    // through to the file-open path. The single-path handleLoadBinary already
-    // had this check; the batched array dispatcher (which calls
-    // loadSingleBinary per entry) skipped it, so URI entries returned
-    // "load failed" while raw paths in the same batch loaded fine.
-    if (std.mem.startsWith(u8, path, "dyld_shared_cache:")) {
-        const image_name = path["dyld_shared_cache:".len..];
-        if (image_name.len == 0) return error.OutOfMemory;
-        // v7.15.0 B1: doc/db/loaders allocate from store_alloc (long-lived).
-        const store_alloc = ctx.store.allocator;
-        const extracted = dyld_cache.loadImage(store_alloc, ctx.io, image_name) catch return error.OutOfMemory;
+fn loadError(ctx: ToolContext, path: []const u8, message: []const u8, elapsed: i64) ToolError!ToolResult {
+    const resp = json.errorResponse(ctx.allocator, path, message, elapsed) catch return ToolError.OutOfMemory;
+    return .{ .json_response = resp, .is_error = true };
+}
 
-        const dc_doc_id = ctx.store.nextId();
-        const dc_entry = store_alloc.create(DocumentEntry) catch return error.OutOfMemory;
-        dc_entry.* = .{
-            .doc = types.Document.init(store_alloc, dc_doc_id, extracted.path, extracted.data),
-            .db = Database.init(store_alloc, ctx.io),
-            .call_index = null,
-        };
+fn loadFailure(ctx: ToolContext, err: anyerror) LoadOutcome {
+    return .fail(switch (err) {
+        error.MemoryBudgetExceeded => overMemoryBudget(ctx.allocator) orelse "memory budget reached, close unused documents and retry",
+        error.FileTooBig, error.StreamTooLong => "binary too large (maximum 500 MiB)",
+        error.InvalidMacho => "failed to parse Mach-O",
+        error.InvalidElf => "failed to parse ELF",
+        error.InvalidPe => "failed to parse PE",
+        error.FileNotFound => "cannot open file: file not found",
+        error.AccessDenied => "cannot open file: permission denied",
+        error.OutOfMemory => "out of memory while loading binary",
+        error.BudgetExceeded => "load_binary exceeded budget, partial state discarded",
+        else => ctx.allocator.print("load failed: {s}", .{@errorName(err)}) catch "load failed",
+    });
+}
 
-        var dc_load_opts = types.LoadOptions{};
-        parseLoadOptions(params, &dc_entry.doc, &dc_load_opts);
+const LoadBatch = struct {
+    // One job per distinct, nonempty path. Rows always retain input order.
+    const Job = struct {
+        scratch: std.heap.ArenaAllocator,
+        row: usize,
+        id: u64,
+        change: enum { none, document, list_only } = .none,
+        repeat_result: ?[]const u8 = null,
+    };
+    ctx: ToolContext,
+    params: std.json.Value,
+    jobs: []Job,
+    items: []json.BatchItem,
 
-        dc_entry.doc = macho.parse(store_alloc, dc_doc_id, extracted.path, extracted.data, dc_load_opts) catch {
-            store_alloc.destroy(dc_entry);
-            return error.OutOfMemory;
-        };
-
-        var dc_budget = LoadBudget{ .io = ctx.io, .deadline_ms = start_b + 600_000 };
-        finalizeLoad(ctx, dc_entry, extracted.data, &dc_budget) catch return error.OutOfMemory;
-
-        ctx.store.put(dc_entry) catch return error.OutOfMemory;
-        return json.serializeDocumentInfo(ctx.allocator, dc_entry.doc) catch return error.OutOfMemory;
+    fn work(batch: *LoadBatch, i: usize) void {
+        const job = &batch.jobs[i];
+        const item = &batch.items[job.row];
+        const start = timestampMs(batch.ctx.io);
+        // Never share a request arena or progress stream between workers.
+        var worker = batch.ctx;
+        worker.allocator = job.scratch.allocator();
+        worker.progress_token = null;
+        worker.server = null;
+        var added = false;
+        worker.batch_added = &added;
+        const outcome = doLoad(worker, item.input, batch.params, job.id, start) catch |err| loadFailure(worker, err);
+        // Publication can succeed even if a later member or output allocation
+        // fails. Only a direct document row can carry a collision note.
+        if (added) job.change = if (outcome.result != null) .document else .list_only;
+        if (outcome.archive) |report| {
+            if (!added) job.repeat_result = report.body;
+            item.success = report.success;
+            item.result = report.body;
+            if (!report.success) item.err = "one or more archive members failed";
+        } else {
+            if (outcome.already_loaded) job.repeat_result = outcome.result;
+            item.success = outcome.result != null;
+            item.result = outcome.result;
+            item.err = outcome.message;
+        }
+        item.time_ms = timestampMs(worker.io) - start;
     }
+};
 
-    // Dedup: if a document with this path is already loaded, return its existing doc_id.
-    {
-        ctx.store.mutex.lockUncancelable(ctx.io);
-        defer ctx.store.mutex.unlock(ctx.io);
-        var it = ctx.store.documents.valueIterator();
-        while (it.next()) |entry_ptr| {
-            if (std.mem.eql(u8, entry_ptr.*.doc.path, path)) {
-                const existing = entry_ptr.*;
-                // v7.9.1 Q1.d: detect arch mismatch — if caller passed a
-                // different arch in options, warn that re-load is needed.
-                var requested_arch: ?types.Arch = null;
-                if (getObject(params, "options")) |po| {
-                    if (getString(po, "arch")) |arch_str| {
-                        requested_arch = parseArchString(arch_str);
-                    }
-                }
-                const arch_mismatch = requested_arch != null and requested_arch.? != existing.doc.arch;
-                if (arch_mismatch) {
-                    return try std.fmt.allocPrint(ctx.allocator,
-                        \\{{"doc_id":{d},"path":"{s}","format":"{s}","arch":"{s}","already_loaded":true,"note":"Path already loaded (doc_id={d}) with arch={s}. New options ignored. Call close_document first to reload fresh.","stats":{{"procedure_count":{d},"string_count":{d},"import_count":{d},"segment_count":{d}}}}}
-                    , .{
-                        existing.doc.id,
-                        existing.doc.path,
-                        existing.doc.format.toString(),
-                        existing.doc.arch.toString(),
-                        existing.doc.id,
-                        existing.doc.arch.toString(),
-                        @as(u32, @intCast(existing.doc.procedures.items.len)),
-                        @as(u32, @intCast(existing.doc.strings.items.len)),
-                        @as(u32, @intCast(existing.doc.imports.items.len)),
-                        @as(u32, @intCast(existing.doc.segments.len)),
-                    });
-                }
-                return try std.fmt.allocPrint(ctx.allocator,
-                    \\{{"doc_id":{d},"path":"{s}","format":"{s}","arch":"{s}","already_loaded":true,"stats":{{"procedure_count":{d},"string_count":{d},"import_count":{d},"segment_count":{d}}}}}
-                , .{
-                    existing.doc.id,
-                    existing.doc.path,
-                    existing.doc.format.toString(),
-                    existing.doc.arch.toString(),
-                    @as(u32, @intCast(existing.doc.procedures.items.len)),
-                    @as(u32, @intCast(existing.doc.strings.items.len)),
-                    @as(u32, @intCast(existing.doc.imports.items.len)),
-                    @as(u32, @intCast(existing.doc.segments.len)),
-                });
-            }
+/// Restore numeric-ID guidance after all workers have joined. Only include
+/// lower IDs, in ID order, so completion timing cannot change the response.
+fn batchNameNotes(ctx: ToolContext, jobs: []const LoadBatch.Job, items: []json.BatchItem) !void {
+    const a = ctx.allocator;
+    const docs = try ctx.store.snapshot(a);
+    defer a.free(docs);
+    if (docs.len < 2) return;
+    // The snapshot is already in ID order. Keep one inline ID for the
+    // usual unique basename and allocate a list only for an actual clash.
+    const Group = struct { first: u64, ids: std.ArrayList(u64) = .empty };
+    var by_name = std.StringHashMap(Group).init(a);
+    defer {
+        var groups = by_name.valueIterator();
+        while (groups.next()) |group| group.ids.deinit(a);
+        by_name.deinit();
+    }
+    try by_name.ensureTotalCapacity(@intCast(docs.len));
+    for (docs) |doc| {
+        const name = std.Io.Dir.path.basename(doc.doc.path);
+        const gop = by_name.getOrPutAssumeCapacity(name);
+        const group = gop.value_ptr;
+        if (!gop.found_existing) {
+            group.* = .{ .first = doc.doc.id };
+            continue;
+        }
+        if (group.ids.items.len == 0) try group.ids.append(a, group.first);
+        if (group.ids.items.len < 16) try group.ids.append(a, doc.doc.id);
+    }
+    for (jobs) |job| {
+        if (job.change != .document) continue;
+        const item = &items[job.row];
+        const payload = item.result orelse continue;
+        const group = by_name.get(std.Io.Dir.path.basename(item.input)) orelse continue;
+        if (group.ids.items.len == 0 or group.first >= job.id) continue;
+        const doc = ctx.store.get(job.id) orelse continue;
+        var buf = std.Io.Writer.Allocating.init(a);
+        defer buf.deinit();
+        const w = &buf.writer;
+        try w.writeAll(payload[0 .. payload.len - 1]);
+        try w.writeAll(if (doc.doc.note == null) ",\"note\":" else ",\"name_collision\":");
+        try w.writeAll("\"Other documents share this name. Use a numeric doc_id. Earlier IDs include ");
+        for (group.ids.items, 0..) |id, i| {
+            if (id >= job.id) break;
+            if (i != 0) try w.writeAll(", ");
+            try w.print("{d}", .{id});
+        }
+        try w.writeAll(".\"}");
+        item.result = try buf.toOwnedSlice();
+    }
+}
+
+fn loadBatch(ctx: ToolContext, params: std.json.Value, paths: []const std.json.Value) ToolError!ToolResult {
+    const a = ctx.allocator;
+    if (paths.len == 0) return loadError(ctx, "load_binary", "at least one path is required", 0);
+    const items = try a.alloc(json.BatchItem, paths.len);
+    defer a.free(items);
+    const jobs = try a.alloc(LoadBatch.Job, paths.len);
+    defer a.free(jobs);
+    var count: usize = 0;
+    defer for (jobs[0..count]) |*job| job.scratch.deinit();
+    const Duplicate = struct { row: usize, job: usize };
+    var duplicates: std.ArrayList(Duplicate) = .empty;
+    defer duplicates.deinit(a);
+    var seen = std.StringHashMap(usize).init(a);
+    defer seen.deinit();
+    // Assign IDs on the submitting thread. Never expose completion order or
+    // race identical paths. Failed entries may leave holes in the ID space.
+    for (paths, 0..) |pv, i| {
+        const path = if (pv == .string) trimString(pv.string) else "";
+        items[i] = .{ .input = path, .success = false };
+        if (path.len == 0) {
+            items[i].err = "expected a nonempty path string";
+            continue;
+        }
+        const pos = try seen.getOrPut(path);
+        if (pos.found_existing) {
+            try duplicates.append(a, .{ .row = i, .job = pos.value_ptr.* });
+        } else {
+            pos.value_ptr.* = count;
+            jobs[count] = .{
+                .scratch = std.heap.ArenaAllocator.init(ctx.store.allocator),
+                .row = i,
+                .id = ctx.store.nextId(),
+            };
+            count += 1;
         }
     }
-
-    const file = std.Io.Dir.cwd().openFile(ctx.io, path, .{}) catch |err| {
-        _ = std.fmt.allocPrint(ctx.allocator, "cannot open '{s}': {s}", .{ path, @errorName(err) }) catch {};
-        return error.OutOfMemory;
-    };
-    defer file.close(ctx.io);
-
-    // Check file size before reading — cap at MAX_BINARY_SIZE
-    const file_stat = file.stat(ctx.io) catch null;
-    const file_size: u64 = if (file_stat) |s| s.size else 0;
-    const is_large = file_size > 50 * 1024 * 1024;
-
-    // Reject before reading if file is too large
-    if (file_size > MAX_BINARY_SIZE) {
-        _ = std.fmt.allocPrint(ctx.allocator, "binary too large ({d}MB, max {d}MB). For FAT/universal binaries, use options.fat_arch to select one architecture slice.", .{ file_size / (1024 * 1024), MAX_BINARY_SIZE / (1024 * 1024) }) catch {};
-        return error.OutOfMemory;
+    var batch: LoadBatch = .{ .ctx = ctx, .params = params, .jobs = jobs[0..count], .items = items };
+    ctx.store.pool.run(ctx.io, count, &batch, LoadBatch.work);
+    // Reused, pending and failed inputs need no store snapshot. A partially
+    // successful archive changes the resource list but has no document row.
+    var documents = false;
+    var changed = false;
+    for (batch.jobs) |job| {
+        documents = documents or job.change == .document;
+        changed = changed or job.change != .none;
     }
+    if (changed) ctx.documentAdded();
+    if (documents) try batchNameNotes(ctx, batch.jobs, items);
+    for (duplicates.items) |dup| {
+        const job = &jobs[dup.job];
+        const item = &items[dup.row];
+        item.* = items[job.row];
+        item.time_ms = 0;
+        if (item.result) |payload| {
+            // Include collision guidance, and format the duplicate once.
+            if (job.repeat_result == null) {
+                job.repeat_result = try a.print("{s},\"already_loaded\":true}}", .{payload[0 .. payload.len - 1]});
+            }
+            item.result = job.repeat_result;
+        }
+    }
+    ctx.emitProgress(6, 6, "batch complete");
+    const response = json.batchResponse(a, items) catch return ToolError.OutOfMemory;
+    // Keep every returned ID available for larger batches within the
+    // server's existing hard limit. Small responses retain the normal shape.
+    return .{ .json_response = response, .meta_max_chars = if (response.len > max_response_chars) 500_000 else null };
+}
 
-    // v7.15.0 B1: data, path, doc, db all live on store_alloc — outlive the
-    // request arena so docs survive arena death.
-    const store_alloc = ctx.store.allocator;
-    const data = readNativeFileToEndAlloc(file, ctx.io, store_alloc, MAX_BINARY_SIZE) catch |err| {
-        _ = std.fmt.allocPrint(ctx.allocator, "cannot read '{s}': {s}", .{ path, @errorName(err) }) catch {};
-        return error.OutOfMemory;
+const LoadMode = enum { full, metadata, background };
+
+fn loadMode(params: std.json.Value) LoadMode {
+    const options = getObject(params, "options") orelse return .full;
+    if (!(getBool(options, "analysis") orelse true)) return .metadata;
+    if (getBool(options, "background") orelse false) return .background;
+    return .full;
+}
+
+fn makeBudget(ctx: ToolContext, params: std.json.Value, start: i64) LoadBudget {
+    const options = getObject(params, "options") orelse .null;
+    const duration = getInt(options, "budget_ms") orelse 600_000;
+    return .{ .io = ctx.io, .deadline_ms = if (duration == 0) std.math.maxInt(i64) else start +| duration };
+}
+
+fn indexLoaderImports(entry: *DocumentEntry) !void {
+    // Imports without an address still need distinct keys.
+    for (entry.doc.imports.items, 0..) |imp, idx| {
+        var fixed_imp = imp;
+        if (fixed_imp.address == 0) {
+            fixed_imp.address = 0xFFFF000000000000 + idx;
+        }
+        try entry.db.addImport(fixed_imp);
+    }
+}
+
+/// A mapping remains open for byte and segment queries. No procedure scan,
+/// string detection, reference generation or runtime scan runs in this mode.
+fn publishMapping(ctx: ToolContext, entry: *DocumentEntry) !LoadOutcome {
+    errdefer teardownDocumentEntry(ctx.store.allocator, entry);
+    entry.doc.mapped_only = true;
+    entry.doc.runtime_matches = 0;
+    try indexLoaderImports(entry);
+    for (entry.doc.procedures.items) |proc| try entry.db.addProcedure(proc);
+    const result = try json.serializeDocumentInfo(ctx.allocator, entry.doc);
+    try ctx.store.put(entry);
+    ctx.documentAdded();
+    ctx.emitProgress(6, 6, "file mapped");
+    return .ok(result);
+}
+
+fn previewJson(a: Allocator, entry: *DocumentEntry) ![]const u8 {
+    const doc = &entry.doc;
+    var addr_buf: [20]u8 = undefined;
+    return json.stringify(a, .{
+        .analysis_status = "pending",
+        .doc_id = doc.id,
+        .path = doc.path,
+        .format = doc.format.toString(),
+        .arch = doc.arch.toString(),
+        .entry_point = json.formatAddress(&addr_buf, doc.entry_point),
+        .file_size = (entry.backing orelse doc.data).len,
+        .segment_count = doc.segments.len,
+        .import_count = doc.imports.items.len,
+        .next_call = .{ .tool = "get_binary_context", .arguments = .{ .doc_id = doc.id } },
+    });
+}
+
+fn pendingResponse(ctx: ToolContext, method: []const u8, doc_id: u64) ToolError!?ToolResult {
+    ctx.store.mutex.lockUncancelable(ctx.io);
+    defer ctx.store.mutex.unlock(ctx.io);
+    const job = ctx.store.pending.get(doc_id) orelse return null;
+    if (job.failure) |err| {
+        const msg = try ctx.allocator.print("background analysis failed ({s}). Close document {d} and retry.", .{ err, doc_id });
+        return try loadError(ctx, method, msg, 0);
+    }
+    return .{ .json_response = json.successResponse(ctx.allocator, method, job.preview, 0) catch return ToolError.OutOfMemory };
+}
+
+fn indexInBackground(store: *DocumentStore, entry: *DocumentEntry, budget: LoadBudget, held: load_pool.Pool.Ticket, server: ?*anyopaque) void {
+    var ticket = held;
+    defer ticket.release();
+    var work = std.heap.ArenaAllocator.init(store.allocator);
+    defer work.deinit();
+    const ctx: ToolContext = .{ .store = store, .io = store.io, .session_id = "", .allocator = work.allocator(), .server = server };
+    var deadline = budget;
+    const id = entry.doc.id;
+    deadline.background_store = store;
+    deadline.background_id = id;
+    const backing = entry.backing.?;
+    finalizeLoad(ctx, entry, backing, &deadline) catch |err| {
+        store.mutex.lockUncancelable(store.io);
+        defer store.mutex.unlock(store.io);
+        if (store.pending.getPtr(id)) |job| job.failure = @errorName(err);
     };
-    const stored_path = store_alloc.dupe(u8, path) catch return error.OutOfMemory;
+}
 
-    const doc_id = ctx.store.nextId();
-    const entry = store_alloc.create(DocumentEntry) catch return error.OutOfMemory;
-    entry.* = .{
-        .doc = types.Document.init(store_alloc, doc_id, stored_path, data),
-        .db = Database.init(store_alloc, ctx.io),
-        .call_index = null,
+fn launchBackground(ctx: ToolContext, entry: *DocumentEntry, budget: LoadBudget, ticket: load_pool.Pool.Ticket) ![]const u8 {
+    const store = ctx.store;
+    const a = store.allocator;
+    const id = entry.doc.id;
+    const preview = try previewJson(ctx.allocator, entry);
+    const path = try a.dupe(u8, entry.doc.path);
+    errdefer a.free(path);
+    const saved_preview = try a.dupe(u8, preview);
+    errdefer a.free(saved_preview);
+    entry.background = true;
+    store.mutex.lockUncancelable(store.io);
+    defer store.mutex.unlock(store.io);
+    try store.pending.put(a, id, .{ .path = path, .preview = saved_preview, .source = entry.source.? });
+    errdefer _ = store.pending.remove(id);
+    try store.background_jobs.concurrent(store.io, indexInBackground, .{ store, entry, budget, ticket, ctx.server });
+    return preview;
+}
+
+fn existingLoad(ctx: ToolContext, path: []const u8, identity: SourceIdentity, batch: bool, mode: LoadMode) !?LoadOutcome {
+    const store = ctx.store;
+    const key = SourceKey{ .path = path, .identity = identity, .mapped_only = mode == .metadata };
+    store.mutex.lockUncancelable(ctx.io);
+    if (store.sources.get(key)) |entry| {
+        // The lifetime lock protects the entry while the response is built.
+        store.mutex.unlock(ctx.io);
+        const payload = try json.serializeDocumentInfo(ctx.allocator, entry.doc);
+        if (!batch) return LoadOutcome.ok(payload);
+        return .{
+            .result = try ctx.allocator.print("{s},\"already_loaded\":true}}", .{payload[0 .. payload.len - 1]}),
+            .already_loaded = true,
+        };
+    }
+    defer store.mutex.unlock(ctx.io);
+    if (mode == .metadata) return null;
+    var jobs = store.pending.valueIterator();
+    while (jobs.next()) |job| {
+        if (job.failure == null and eql(job.path, path) and std.meta.eql(identity, job.source)) {
+            return LoadOutcome.ok(try ctx.allocator.dupe(u8, job.preview));
+        }
+    }
+    return null;
+}
+
+/// Parse into independent owned storage. This function consumes both input
+/// allocations on success and failure. Embedded ELF images retain the whole
+/// container as their backing allocation.
+fn parseOwned(ctx: ToolContext, id: u64, path: []const u8, data: []const u8, opts: types.LoadOptions) !*DocumentEntry {
+    const a = ctx.store.allocator;
+    const entry = a.create(DocumentEntry) catch |err| {
+        a.free(path);
+        a.free(data);
+        return err;
     };
-
-    var single_opts = types.LoadOptions{};
-    parseLoadOptions(params, &entry.doc, &single_opts);
-
+    entry.* = .{ .doc = types.Document.init(a, id, path, data), .db = Database.init(a, ctx.io), .backing = data };
+    errdefer teardownDocumentEntry(a, entry);
     const format = detectFormat(data);
-    const opts = single_opts;
+    entry.doc.format = format;
+    entry.doc.arch = opts.arch orelse .arm64;
     switch (format) {
-        .macho => {
-            entry.doc = macho.parse(store_alloc, doc_id, stored_path, data, opts) catch return error.OutOfMemory;
-        },
-        .elf => {
-            entry.doc = elf_loader.parse(store_alloc, doc_id, stored_path, data, opts) catch return error.OutOfMemory;
-        },
-        .pe => {
-            entry.doc = pe_loader.parse(store_alloc, doc_id, stored_path, data, opts) catch return error.OutOfMemory;
-        },
-        .zip => {
-            // APK/ZIP in batch mode — skip (handle at top level only)
-            entry.doc = types.Document.init(store_alloc, doc_id, stored_path, data);
-            entry.doc.format = .zip;
-        },
-        .pbp => {
-            // PBP container: extract ELF from section 6 (DATA.PSP)
-            if (data.len >= 40) {
-                const elf_offset = std.mem.readInt(u32, data[32..36], .little); // offset[6]
-                const raw_end = std.mem.readInt(u32, data[36..40], .little); // offset[7]
-                const elf_end = if (raw_end > elf_offset) raw_end else @as(u32, @intCast(@min(data.len, std.math.maxInt(u32))));
-                if (elf_offset < elf_end and elf_end <= data.len) {
-                    const elf_data = data[elf_offset..elf_end];
-                    if (elf_loader.isElf(elf_data)) {
-                        entry.doc = elf_loader.parse(store_alloc, doc_id, stored_path, elf_data, opts) catch return error.OutOfMemory;
-                    } else {
-                        entry.doc = types.Document.init(store_alloc, doc_id, stored_path, data);
-                        entry.doc.format = .pbp;
-                        entry.doc.note = pbpEncryptedHint(elf_data);
-                    }
-                } else {
-                    entry.doc = types.Document.init(store_alloc, doc_id, stored_path, data);
-                    entry.doc.format = .pbp;
-                }
-            } else {
-                entry.doc = types.Document.init(store_alloc, doc_id, stored_path, data);
-                entry.doc.format = .pbp;
+        .macho => entry.doc = macho.parse(a, id, path, data, opts) catch |err|
+            return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidMacho,
+        .elf => entry.doc = elf_loader.parse(a, id, path, data, opts) catch |err|
+            return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidElf,
+        .pe => entry.doc = pe_loader.parse(a, id, path, data, opts) catch |err|
+            return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidPe,
+        .zip => {},
+        .pbp => if (data.len >= 40) {
+            const begin = std.mem.readInt(u32, data[0x20..0x24], .little);
+            const end_raw = std.mem.readInt(u32, data[0x24..0x28], .little);
+            const end = if (end_raw > begin) end_raw else data.len;
+            if (begin < end and end <= data.len) {
+                const image = data[begin..end];
+                if (elf_loader.isElf(image)) {
+                    entry.doc = elf_loader.parse(a, id, path, image, opts) catch |err|
+                        return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidElf;
+                } else entry.doc.note = pbpEncryptedHint(image);
             }
         },
         .psx_exe => {
-            entry.doc = types.Document.init(store_alloc, doc_id, stored_path, data);
-            entry.doc.format = .psx_exe;
-            synthesizePsxExeSegments(store_alloc, &entry.doc, data) catch {};
-            if (single_opts.entry) |e| entry.doc.entry_point = e;
+            try synthesizePsxExeSegments(a, &entry.doc, data);
+            if (opts.entry) |address| entry.doc.entry_point = address;
         },
-        .raw => {
-            // v7.9.0 K.2: route through finalizeRawDocument so the arch set
-            // from options (above) is preserved instead of clobbered by
-            // Document.init()'s arm64 default.
-            finalizeRawDocument(store_alloc, &entry.doc, data, entry.doc.arch, single_opts.entry, single_opts.base);
-        },
+        .raw => try finalizeRawDocument(a, &entry.doc, data, entry.doc.arch, opts.entry, opts.base),
     }
-
-    try finalizeLoad(ctx, entry, data, null);
-
-    // Check for name collisions and append note if other docs share this basename
-    const new_basename = std.fs.path.basename(path);
-    var collision_buf = std.Io.Writer.Allocating.init(ctx.allocator);
-    const cw = &collision_buf.writer;
-    var collision_count: u32 = 0;
-    {
-        ctx.store.mutex.lockUncancelable(ctx.io);
-        defer ctx.store.mutex.unlock(ctx.io);
-        var cit = ctx.store.documents.iterator();
-        while (cit.next()) |de| {
-            if (de.key_ptr.* == entry.doc.id) continue;
-            if (std.mem.eql(u8, std.fs.path.basename(de.value_ptr.*.doc.path), new_basename)) {
-                if (collision_count > 0) cw.writeAll(", ") catch {};
-                cw.print("{d}", .{de.key_ptr.*}) catch {};
-                collision_count += 1;
-            }
-        }
-    }
-
-    const base_json = json.serializeDocumentInfo(ctx.allocator, entry.doc) catch return error.OutOfMemory;
-
-    // Append extra metadata fields if needed (collision note, large_binary flag)
-    var extra = std.Io.Writer.Allocating.init(ctx.allocator);
-    const ew = &extra.writer;
-    if (collision_count > 0) {
-        const collision_ids = collision_buf.toOwnedSlice() catch "";
-        ew.print(",\"note\":\"Other documents share this name (use numeric doc_id): {s}\"", .{collision_ids}) catch {};
-    }
-    if (is_large) {
-        ew.print(",\"large_binary\":true,\"file_size_mb\":{d}", .{file_size / (1024 * 1024)}) catch {};
-    }
-    if (extra.written().len > 0) {
-        const extra_str = extra.toOwnedSlice() catch "";
-        return std.fmt.allocPrint(
-            ctx.allocator,
-            "{s}{s}{s}",
-            .{ base_json[0 .. base_json.len - 1], extra_str, "}" },
-        ) catch return error.OutOfMemory;
-    }
-    return base_json;
+    return entry;
 }
 
-/// Load a binary from raw bytes (used by ZIP/APK extraction).
-/// Same as loadSingleBinary but skips file I/O.
-fn loadSingleBinaryFromData(ctx: ToolContext, path: []const u8, data: []const u8, params: std.json.Value) ![]const u8 {
-    // v7.15.0 B1: doc/db/path/data persist on store_alloc. Caller passes `data`
-    // sliced from a parent ZIP buffer (in the per-request arena), so we
-    // alias here WITHOUT copying — owns_data=false so close_document doesn't
-    // double-free. `path` is a synthesized virtual path that we dupe; owns_path=true.
-    const store_alloc = ctx.store.allocator;
-    const stored_path = store_alloc.dupe(u8, path) catch return error.OutOfMemory;
-    const doc_id = ctx.store.nextId();
-    const entry = store_alloc.create(DocumentEntry) catch return error.OutOfMemory;
-    entry.* = .{
-        .doc = types.Document.init(store_alloc, doc_id, stored_path, data),
-        .db = Database.init(store_alloc, ctx.io),
-        .call_index = null,
-        .owns_data = false,
-        .owns_path = true,
-    };
+fn optionsForLoad(params: std.json.Value) types.LoadOptions {
+    var result = types.LoadOptions{};
+    const options = getObject(params, "options") orelse return result;
+    if (getString(options, "arch")) |name| result.arch = parseArchString(name);
+    if (getString(options, "fat_arch")) |name| result.fat_arch = parseArchString(name);
+    result.base = getU64(options, "base");
+    result.entry = getU64(options, "entry");
+    return result;
+}
 
-    if (getObject(params, "options")) |opts| {
-        if (getString(opts, "arch")) |arch_str| {
-            if (std.ascii.eqlIgnoreCase(arch_str, "arm64")) entry.doc.arch = .arm64;
-            if (std.ascii.eqlIgnoreCase(arch_str, "x86_64")) entry.doc.arch = .x86_64;
-            if (std.ascii.eqlIgnoreCase(arch_str, "arm32")) entry.doc.arch = .arm32;
-            if (std.ascii.eqlIgnoreCase(arch_str, "x86")) entry.doc.arch = .x86;
-            if (std.ascii.eqlIgnoreCase(arch_str, "mips32")) entry.doc.arch = .mips32;
+fn doLoad(ctx: ToolContext, path: []const u8, params: std.json.Value, reserved_id: ?u64, start: i64) !LoadOutcome {
+    const store = ctx.store;
+    const a = store.allocator;
+    const mode = loadMode(params);
+    const opts = optionsForLoad(params);
+    var budget = makeBudget(ctx, params, start);
+    const lock = &store.path_locks[std.hash.Wyhash.hash(0, path) % store.path_locks.len];
+    lock.lockUncancelable(ctx.io);
+    defer lock.unlock(ctx.io);
+    const uri = "dyld_shared_cache:";
+    const dyld = std.mem.startsWith(u8, path, uri);
+    if (dyld and path.len == uri.len) return .fail("dyld_shared_cache: requires an image name");
+    if (dyld and mode == .background) return .fail("background indexing requires a regular file");
+    var file: ?std.Io.File = null;
+    defer if (file) |f| f.close(ctx.io);
+    var identity: ?SourceIdentity = null;
+    if (!dyld) {
+        if (nonRegularFileReason(ctx.io, path)) |why| return .fail(try ctx.allocator.print("not loaded: it {s}", .{why}));
+        file = try std.Io.Dir.cwd().openFile(ctx.io, path, .{});
+        const stat = try file.?.stat(ctx.io);
+        if (stat.kind != .file) return .fail("not a regular file");
+        if (stat.size > MAX_BINARY_SIZE) return error.FileTooBig;
+        identity = SourceIdentity.init(stat, opts);
+    }
+    if (identity) |source| {
+        if (try existingLoad(ctx, path, source, reserved_id != null, mode)) |existing| return existing;
+    }
+    if (overMemoryBudget(ctx.allocator)) |msg| return .fail(msg);
+    // Archive expansion can be much larger than the file. Serialize it with
+    // other loads and check the live footprint before admitting each member.
+    const archive_hint = std.ascii.endsWithIgnoreCase(path, ".zip") or std.ascii.endsWithIgnoreCase(path, ".apk");
+    const size: ?u64 = if (archive_hint or dyld) null else identity.?.size;
+    var ticket = if (mode == .background)
+        store.pool.tryAcquire(ctx.io, memory_budget_bytes, size) orelse return .fail("no load slot or memory available, retry background indexing later")
+    else
+        try store.pool.acquire(ctx.io, memory_budget_bytes, size);
+    var held = true;
+    defer if (held) ticket.release();
+    const id = reserved_id orelse store.nextId();
+    const entry = if (dyld) blk: {
+        const image = dyld_cache.loadImage(a, ctx.io, path[uri.len..]) catch |err| {
+            return .fail(switch (err) {
+                error.UnknownCachePath => "arm64e dyld shared cache file not found on this system",
+                error.UnsupportedMagic => "unrecognized dyld shared cache header",
+                error.TruncatedHeader => "dyld cache header is truncated or unreadable",
+                error.ImagesTableNotFound => "dyld cache header has no images table at the expected offset",
+                error.ImageNotFound => "image not found in cache. Try the image basename or full install path.",
+                error.ImageSpansSubcaches => "image spans a subcache file. Split images are unsupported.",
+                error.Truncated => "extracted image is empty or exceeds 200 MiB after packing",
+                error.OutOfMemory => "out of memory while extracting image",
+                error.OpenFailed => "failed to open the dyld shared cache file",
+                error.ReadFailed => "I/O error reading the dyld shared cache",
+            });
+        };
+        break :blk try parseOwned(ctx, id, image.path, image.data, opts);
+    } else blk: {
+        const bytes = try readNativeFileToEndAlloc(file.?, ctx.io, a, MAX_BINARY_SIZE);
+        var owns_bytes = true;
+        defer if (owns_bytes) a.free(bytes);
+        const after = try file.?.stat(ctx.io);
+        if (bytes.len != after.size or !std.meta.eql(identity.?, SourceIdentity.init(after, opts)))
+            return .fail("file changed during the read, retry with a stable copy");
+        if (detectFormat(bytes) == .zip and mode != .metadata) {
+            if (mode == .background) return .fail("use a regular load to expand ZIP/APK members");
+            if (!archive_hint) {
+                ticket.release();
+                held = false;
+                ticket = try store.pool.acquire(ctx.io, memory_budget_bytes, null);
+                held = true;
+            }
+            return .{ .archive = try extractBinariesFromZip(ctx, path, bytes, params, &budget) };
+        }
+        const name = try a.dupe(u8, path);
+        owns_bytes = false;
+        break :blk try parseOwned(ctx, id, name, bytes, opts);
+    };
+    entry.source = identity;
+    if (mode == .metadata) return publishMapping(ctx, entry);
+    if (mode == .background) {
+        errdefer teardownDocumentEntry(a, entry);
+        const preview = try launchBackground(ctx, entry, budget, ticket);
+        held = false;
+        return .ok(preview);
+    }
+
+    // finalizeLoad takes ownership even on failure.
+    finalizeLoad(ctx, entry, entry.backing.?, &budget) catch |err| {
+        if (err == error.BudgetExceeded) {
+            return .fail(try ctx.allocator.print("load_binary exceeded budget after phase={s} (elapsed {d}ms), partial state discarded. Increase options.budget_ms.", .{ budget.last_phase, timestampMs(ctx.io) - start }));
+        }
+        return err;
+    };
+    const body = try json.serializeDocumentInfo(ctx.allocator, entry.doc);
+    if (identity) |src| {
+        if (src.size > 50 * 1024 * 1024) {
+            return .ok(try ctx.allocator.print("{s},\"large_binary\":true,\"file_size_mb\":{d}}}", .{ body[0 .. body.len - 1], src.size / (1024 * 1024) }));
         }
     }
+    return .ok(body);
+}
 
-    const format = detectFormat(data);
-    const opts = types.LoadOptions{};
-    switch (format) {
-        .macho => {
-            entry.doc = macho.parse(store_alloc, doc_id, stored_path, data, opts) catch return error.OutOfMemory;
-        },
-        .elf => {
-            entry.doc = elf_loader.parse(store_alloc, doc_id, stored_path, data, opts) catch return error.OutOfMemory;
-        },
-        .pe => {
-            entry.doc = pe_loader.parse(store_alloc, doc_id, stored_path, data, opts) catch return error.OutOfMemory;
-        },
-        .pbp => {
-            // PBP container: extract ELF from section 6 (DATA.PSP)
-            if (data.len >= 40) {
-                const elf_offset = std.mem.readInt(u32, data[32..36], .little); // offset[6]
-                const raw_end = std.mem.readInt(u32, data[36..40], .little); // offset[7]
-                const elf_end = if (raw_end > elf_offset) raw_end else @as(u32, @intCast(@min(data.len, std.math.maxInt(u32))));
-                if (elf_offset < elf_end and elf_end <= data.len) {
-                    const elf_data = data[elf_offset..elf_end];
-                    if (elf_loader.isElf(elf_data)) {
-                        entry.doc = elf_loader.parse(store_alloc, doc_id, stored_path, elf_data, opts) catch return error.OutOfMemory;
-                    } else {
-                        entry.doc.format = .pbp;
-                        entry.doc.note = pbpEncryptedHint(elf_data);
-                    }
-                } else {
-                    entry.doc.format = .pbp;
-                }
-            } else {
-                entry.doc.format = .pbp;
-            }
-        },
-        .zip, .raw => {
-            entry.doc.format = format;
-        },
-        .psx_exe => {
-            entry.doc.format = .psx_exe;
-            synthesizePsxExeSegments(store_alloc, &entry.doc, data) catch {};
-        },
-    }
-
-    try finalizeLoad(ctx, entry, data, null);
-    return json.serializeDocumentInfo(ctx.allocator, entry.doc) catch return error.OutOfMemory;
+/// Consume the member's storage, including on failure. A stored member owns
+/// a copy. A deflated member adopts the decompression buffer directly.
+fn loadArchiveMember(ctx: ToolContext, path: []const u8, copy: []const u8, params: std.json.Value, budget: *LoadBudget) ![]const u8 {
+    const a = ctx.store.allocator;
+    const name = a.dupe(u8, path) catch |err| {
+        a.free(copy);
+        return err;
+    };
+    const entry = try parseOwned(ctx, ctx.store.nextId(), name, copy, optionsForLoad(params));
+    try finalizeLoad(ctx, entry, copy, budget);
+    return json.serializeDocumentInfo(ctx.allocator, entry.doc);
 }
 
 fn handleListDocuments(ctx: ToolContext, params: std.json.Value) ToolError!ToolResult {
     const start = timestampMs(ctx.io);
     const explicit_summary = getBool(params, "summary");
-    const doc_count = ctx.store.documents.count();
+    // Pending jobs can finish during serialization. Snapshot both sets
+    // under one lock, copying only those names that could be reclaimed.
+    const PendingRow = struct {
+        id: u64,
+        name: []const u8,
+        failed: bool,
+
+        fn less(_: void, l: @This(), r: @This()) bool {
+            return l.id < r.id;
+        }
+    };
+    const docs, const pending = blk: {
+        ctx.store.mutex.lockUncancelable(ctx.io);
+        defer ctx.store.mutex.unlock(ctx.io);
+        const jobs = try ctx.allocator.alloc(PendingRow, ctx.store.pending.count());
+        var it = ctx.store.pending.iterator();
+        for (jobs) |*job| {
+            const next = it.next().?;
+            job.* = .{
+                .id = next.key_ptr.*,
+                .name = try ctx.allocator.dupe(u8, std.Io.Dir.path.basename(next.value_ptr.path)),
+                .failed = next.value_ptr.failure != null,
+            };
+        }
+        break :blk .{ try ctx.store.snapshotLocked(ctx.allocator), jobs };
+    };
+    DocumentStore.sortById(docs);
+    std.mem.sort(PendingRow, pending, {}, PendingRow.less);
+    const doc_count = docs.len + pending.len;
     const summary = if (explicit_summary) |s| s else (doc_count > 20);
     var buf = std.Io.Writer.Allocating.init(ctx.allocator);
     const w = &buf.writer;
 
     w.writeByte('[') catch return ToolError.OutOfMemory;
-    var it = ctx.store.documents.valueIterator();
+
     var first = true;
-    while (it.next()) |entry_ptr| {
+    for (docs) |entry| {
         if (!first) w.writeByte(',') catch {};
         first = false;
         // For rebased views, use parent's stats (view's doc has empty stats)
-        const stats_doc = if (entry_ptr.*.rebase_parent) |parent| parent.doc else entry_ptr.*.doc;
+        const stats_doc = entry.image();
         if (summary) {
             // Compact: {"doc_id":1,"name":"ssh","arch":"arm64","procs":3207}
             w.writeAll("{\"doc_id\":") catch {};
-            w.print("{d}", .{entry_ptr.*.doc.id}) catch {};
+            w.print("{d}", .{entry.doc.id}) catch {};
             w.writeAll(",\"name\":") catch {};
-            const name = std.fs.path.basename(stats_doc.path);
+            const name = std.Io.Dir.path.basename(entry.doc.path);
             json.writeJsonString(w, name) catch {};
             w.writeAll(",\"arch\":") catch {};
             json.writeJsonString(w, stats_doc.arch.toString()) catch {};
             w.print(",\"procs\":{d}", .{stats_doc.procedures.items.len}) catch {};
             w.writeByte('}') catch {};
         } else {
-            var doc_for_info = entry_ptr.*.doc;
+            var doc_for_info = entry.doc;
+            doc_for_info.data = stats_doc.data;
             doc_for_info.procedures = stats_doc.procedures;
             doc_for_info.strings = stats_doc.strings;
             doc_for_info.imports = stats_doc.imports;
+            doc_for_info.runtime_matches = stats_doc.runtime_matches;
+            doc_for_info.mapped_only = stats_doc.mapped_only;
             if (doc_for_info.segments.len == 0) doc_for_info.segments = stats_doc.segments;
-            const doc_json = json.serializeDocumentInfo(ctx.allocator, doc_for_info) catch continue;
+            const doc_json = json.serializeDocumentInfo(ctx.allocator, doc_for_info) catch return ToolError.OutOfMemory;
             // Inject rebase metadata if present, before the closing brace
-            if (entry_ptr.*.rebase_parent_id) |pid| {
+            if (entry.rebase_parent_id) |pid| {
                 // doc_json ends with '}', insert rebase fields before it
                 if (doc_json.len > 0 and doc_json[doc_json.len - 1] == '}') {
                     w.writeAll(doc_json[0 .. doc_json.len - 1]) catch {};
                     w.print(",\"is_rebased_view\":true,\"parent_doc_id\":{d},\"rebase_delta\":\"0x{x}\"", .{
                         pid,
-                        if (entry_ptr.*.rebase_delta < 0) @as(u128, @bitCast(-entry_ptr.*.rebase_delta)) else @as(u128, @bitCast(entry_ptr.*.rebase_delta)),
+                        if (entry.rebase_delta < 0) @as(u128, @bitCast(-entry.rebase_delta)) else @as(u128, @bitCast(entry.rebase_delta)),
                     }) catch {};
                     w.writeByte('}') catch {};
                 } else {
@@ -4363,12 +4590,21 @@ fn handleListDocuments(ctx: ToolContext, params: std.json.Value) ToolError!ToolR
             }
         }
     }
+    for (pending) |p| {
+        if (!first) try w.writeByte(',');
+        first = false;
+        try w.print("{{\"doc_id\":{d},\"name\":", .{p.id});
+        try json.writeJsonString(w, p.name);
+        try w.writeAll(",\"analysis_status\":");
+        try json.writeJsonString(w, if (p.failed) "failed" else "pending");
+        try w.writeByte('}');
+    }
     w.writeByte(']') catch {};
 
     const result_json = buf.toOwnedSlice() catch return ToolError.OutOfMemory;
     const elapsed = timestampMs(ctx.io) - start;
     const resp = json.successResponse(ctx.allocator, "list_documents", result_json, elapsed) catch return ToolError.OutOfMemory;
-    return .{ .json_response = resp };
+    return .{ .json_response = resp, .meta_max_chars = if (resp.len > max_response_chars) 500_000 else null };
 }
 
 fn handleCloseDocument(ctx: ToolContext, params: std.json.Value) ToolError!ToolResult {
@@ -4376,6 +4612,16 @@ fn handleCloseDocument(ctx: ToolContext, params: std.json.Value) ToolError!ToolR
     const doc_id: u64 = resolveDocId(ctx, params) orelse {
         return docNotFoundErrorFull(ctx, "close_document", params);
     };
+
+    ctx.store.mutex.lockUncancelable(ctx.io);
+    const discarded = ctx.store.pending.fetchRemove(doc_id);
+    ctx.store.mutex.unlock(ctx.io);
+    if (discarded) |job| {
+        job.value.deinit(ctx.store.allocator);
+        // A running job will now fail the atomic publication check.
+        const resp = json.successResponse(ctx.allocator, "close_document", "{\"closed\":true,\"discarded\":true}", timestampMs(ctx.io) - start) catch return ToolError.OutOfMemory;
+        return .{ .json_response = resp };
+    }
 
     // Check if any documents have this as their rebase parent.
     // v7.15.0 B4: hold store.mutex across the iteration; HTTP thread pool can
@@ -4386,12 +4632,11 @@ fn handleCloseDocument(ctx: ToolContext, params: std.json.Value) ToolError!ToolR
     {
         ctx.store.mutex.lockUncancelable(ctx.io);
         defer ctx.store.mutex.unlock(ctx.io);
-        var it = ctx.store.documents.iterator();
-        while (it.next()) |de| {
-            if (de.value_ptr.*.rebase_parent_id) |pid| {
-                if (pid == doc_id) {
-                    child_ids.append(de.key_ptr.*) catch {};
-                }
+        if (ctx.store.rebased_views != 0) {
+            var it = ctx.store.documents.iterator();
+            while (it.next()) |de| {
+                if (de.value_ptr.*.rebase_parent_id == doc_id)
+                    try child_ids.append(de.key_ptr.*);
             }
         }
     }
@@ -4409,20 +4654,9 @@ fn handleCloseDocument(ctx: ToolContext, params: std.json.Value) ToolError!ToolR
         return .{ .json_response = resp, .is_error = true };
     }
 
-    // v7.15.0 B1 pass 2: actually free the doc's allocations (was a leak in
-    // v7.11 hotfix #1 because docs were arena-allocated). Pull the entry out
-    // of the store under the same lock used by remove so concurrent loaders
-    // can't race with our free.
-    var freed_entry: ?*DocumentEntry = null;
-    {
-        ctx.store.mutex.lockUncancelable(ctx.io);
-        defer ctx.store.mutex.unlock(ctx.io);
-        if (ctx.store.documents.fetchRemove(doc_id)) |kv| {
-            freed_entry = kv.value;
-        }
-    }
-    const entry_to_free = freed_entry orelse return docNotFoundError(ctx, "close_document");
+    const entry_to_free = ctx.store.take(doc_id) orelse return docNotFoundError(ctx, "close_document");
     teardownDocumentEntry(ctx.store.allocator, entry_to_free);
+    runtime.releaseFreeMemory();
     ctx.queueNotification("notifications/tools/list_changed");
     ctx.queueNotification("notifications/resources/list_changed"); // v7.16 W5: doc resource removed
 
@@ -4436,6 +4670,7 @@ fn handleCloseDocument(ctx: ToolContext, params: std.json.Value) ToolError!ToolR
 /// Best-effort: each step is independent so a partial setup (e.g. budget
 /// abort during finalizeLoad) can also use this.
 fn teardownDocumentEntry(store_alloc: Allocator, entry: *DocumentEntry) void {
+    entry.context_cache.deinit(store_alloc);
     // Tear down call_index (lazily built on first call_graph request).
     if (entry.call_index) |*ci| {
         var it = ci.valueIterator();
@@ -4456,12 +4691,12 @@ fn teardownDocumentEntry(store_alloc: Allocator, entry: *DocumentEntry) void {
         store_alloc.free(entry.doc.segments);
     }
     entry.doc.deinit();
-    if (entry.owns_data and entry.doc.data.len > 0) {
-        store_alloc.free(entry.doc.data);
-    }
+    if (entry.owns_data) store_alloc.free(entry.backing orelse entry.doc.data);
     if (entry.owns_path and entry.doc.path.len > 0) {
         store_alloc.free(@constCast(entry.doc.path));
     }
+    if (entry.project_strings) |*arena| arena.deinit();
+    if (entry.retained) |*arena| arena.deinit();
     store_alloc.destroy(entry);
 }
 
@@ -4632,7 +4867,7 @@ fn handleAnalyzeFunctions(ctx: ToolContext, params: std.json.Value) ToolError!To
         }
 
         const label_copy = if (dylib_fallback)
-            std.fmt.allocPrint(ctx.allocator, "0x0 (dylib fallback -> 0x{x})", .{effective_addr}) catch "0x0 (dylib fallback)"
+            ctx.allocator.print("0x0 (dylib fallback -> 0x{x})", .{effective_addr}) catch "0x0 (dylib fallback)"
         else
             ctx.allocator.dupe(u8, addrStr(&addr_buf, addr)) catch "?";
 
@@ -4651,8 +4886,7 @@ fn handleAnalyzeFunctions(ctx: ToolContext, params: std.json.Value) ToolError!To
             // > 256 KiB; anything larger is a size-inference bug.
             const MAX_LIFT_BYTES: u64 = 1 * 1024 * 1024; // 1 MiB
             if (proc.size > MAX_LIFT_BYTES) {
-                const err_msg = std.fmt.allocPrint(
-                    ctx.allocator,
+                const err_msg = ctx.allocator.print(
                     "procedure 0x{x} size {d} exceeds lift cap (1 MiB); use disassemble_range for partial inspection",
                     .{ applyRebaseDelta(proc.entry, eff.delta), proc.size },
                 ) catch "procedure size exceeds lift cap";
@@ -4665,8 +4899,8 @@ fn handleAnalyzeFunctions(ctx: ToolContext, params: std.json.Value) ToolError!To
             }
             if (flags.cfg) _ = ensureFunctionCfg(ctx.allocator, proc, eff.db, eff.entry);
             // Prime callees cache before serialization so semantic facts have data
-            _ = ensureCalleesCached(eff.entry, eff.db, proc.entry, ctx.allocator);
-            const base_result_json = serializeProcedureJson(ctx.allocator, proc, eff.db, flags, eff.entry.call_index, doc_id, eff.delta, (max_response_chars - 8192) / (@max(addresses.len, 1) * @as(usize, if (flags.abi or flags.types) 2 else 1))) catch {
+            const cached_calls = try ensureCalleesCached(eff.entry, eff.db, proc.entry);
+            const base_result_json = serializeProcedureJson(ctx.allocator, proc, eff.db, flags, cached_calls, doc_id, eff.delta, (max_response_chars - 8192) / (@max(addresses.len, 1) * @as(usize, if (flags.abi or flags.types) 2 else 1))) catch {
                 items.append(.{ .input = label_copy, .success = false, .err = "serialization error", .time_ms = timestampMs(ctx.io) - item_start }) catch {};
                 continue;
             };
@@ -4679,14 +4913,13 @@ fn handleAnalyzeFunctions(ctx: ToolContext, params: std.json.Value) ToolError!To
                 base_result_json;
             items.append(.{ .input = label_copy, .success = true, .result = result_json, .time_ms = timestampMs(ctx.io) - item_start }) catch {};
         } else if (eff.db.getProcedureContaining(eff_addr)) |containing| {
-            const err_msg = std.fmt.allocPrint(
-                ctx.allocator,
+            const err_msg = ctx.allocator.print(
                 "address 0x{x} is not a procedure entry; it lies inside procedure 0x{x} (pass that address, or use analyze_addresses for classification)",
                 .{ addr, applyRebaseDelta(containing.entry, eff.delta) },
             ) catch "address is not a procedure entry";
             items.append(.{ .input = label_copy, .success = false, .err = err_msg, .time_ms = timestampMs(ctx.io) - item_start }) catch {};
         } else {
-            const err_msg = std.fmt.allocPrint(ctx.allocator, "no procedure at address 0x{x}", .{addr}) catch "no procedure at address";
+            const err_msg = ctx.allocator.print("no procedure at address 0x{x}", .{addr}) catch "no procedure at address";
             items.append(.{ .input = label_copy, .success = false, .err = err_msg, .time_ms = timestampMs(ctx.io) - item_start }) catch {};
         }
     }
@@ -4785,7 +5018,7 @@ fn handleAnalyzeAddresses(ctx: ToolContext, params: std.json.Value) ToolError!To
 
         if (flags.calls) {
             if (containing_proc) |proc| {
-                const callees = ensureCalleesCached(eff.entry, eff.db, proc.entry, ctx.allocator);
+                const callees = try ensureCalleesCached(eff.entry, eff.db, proc.entry);
                 w.writeAll(",\"calls\":[") catch {};
                 for (callees, 0..) |call_addr, i| {
                     if (i > 0) w.writeByte(',') catch {};
@@ -4822,27 +5055,28 @@ fn handleAnalyzeAddresses(ctx: ToolContext, params: std.json.Value) ToolError!To
 
 /// Check if "password" appears in a credential-like context (variable name, config key),
 /// not in error messages or documentation text.
-fn isCredentialPassword(s: []const u8) bool {
+fn isCredentialPassword(scan: *const keywords.BytePairs) bool {
+    const s = scan.bytes;
     // High-confidence: variable-name patterns
-    if (std.mem.indexOf(u8, s, "password=") != null or
-        std.mem.indexOf(u8, s, "password:") != null or
-        std.mem.indexOf(u8, s, "PASSWORD=") != null or
-        std.mem.indexOf(u8, s, "PASSWORD:") != null or
-        std.mem.indexOf(u8, s, "_password") != null or
-        std.mem.indexOf(u8, s, "_PASSWORD") != null or
-        std.mem.indexOf(u8, s, "password_") != null or
-        std.mem.indexOf(u8, s, "PASSWORD_") != null or
+    if (scan.contains("password=") or
+        scan.contains("password:") or
+        scan.contains("PASSWORD=") or
+        scan.contains("PASSWORD:") or
+        scan.contains("_password") or
+        scan.contains("_PASSWORD") or
+        scan.contains("password_") or
+        scan.contains("PASSWORD_") or
         std.mem.startsWith(u8, s, "password") or
         std.mem.startsWith(u8, s, "PASSWORD"))
     {
         // Reject if it looks like an error/warning message
-        if (std.mem.indexOf(u8, s, "deprecated") != null or
-            std.mem.indexOf(u8, s, "Deprecated") != null or
-            std.mem.indexOf(u8, s, "warning") != null or
-            std.mem.indexOf(u8, s, "obsolete") != null or
-            std.mem.indexOf(u8, s, "invalid") != null or
-            std.mem.indexOf(u8, s, "incorrect") != null or
-            std.mem.indexOf(u8, s, "wrong") != null)
+        if (scan.contains("deprecated") or
+            scan.contains("Deprecated") or
+            scan.contains("warning") or
+            scan.contains("obsolete") or
+            scan.contains("invalid") or
+            scan.contains("incorrect") or
+            scan.contains("wrong"))
             return false;
         return true;
     }
@@ -4871,22 +5105,23 @@ pub fn categorizeCapability(s: []const u8, cats_out: *[MAX_CAP_CATS][]const u8) 
 }
 
 fn categorizeCapabilityImpl(s: []const u8, cats_out: *[MAX_CAP_CATS][]const u8, conf_out: ?*[MAX_CAP_CATS]CapConfidence) usize {
+    const scan = keywords.BytePairs.init(s);
     var count: usize = 0;
 
     // Runtime feature flags (FFlag/DFFlag/SFFlag/RFlag + generic patterns)
-    if (std.mem.indexOf(u8, s, "FFlag") != null or std.mem.indexOf(u8, s, "DFFlag") != null or
-        std.mem.indexOf(u8, s, "SFFlag") != null or std.mem.indexOf(u8, s, "RFlag") != null or
+    if (scan.contains("FFlag") or scan.contains("DFFlag") or
+        scan.contains("SFFlag") or scan.contains("RFlag") or
         std.mem.startsWith(u8, s, "FEATURE_") or std.mem.startsWith(u8, s, "feature_") or
         std.mem.startsWith(u8, s, "EXPERIMENT_") or std.mem.startsWith(u8, s, "experiment_") or
-        std.mem.indexOf(u8, s, "launch_darkly") != null or std.mem.indexOf(u8, s, "LaunchDarkly") != null or
-        std.mem.indexOf(u8, s, "unleash") != null)
+        scan.contains("launch_darkly") or scan.contains("LaunchDarkly") or
+        scan.contains("unleash"))
     {
         cats_out[count] = "feature_flag";
         if (conf_out) |co| co[count] = .medium;
         count += 1;
     }
     // Log channels
-    if (std.mem.indexOf(u8, s, "FLog::") != null or std.mem.indexOf(u8, s, "DFLog::") != null) {
+    if (scan.contains("FLog::") or scan.contains("DFLog::")) {
         cats_out[count] = "log_channel";
         if (conf_out) |co| co[count] = .medium;
         count += 1;
@@ -4894,25 +5129,25 @@ fn categorizeCapabilityImpl(s: []const u8, cats_out: *[MAX_CAP_CATS][]const u8, 
     // Endpoints — filter XML/spec namespace URIs that aren't real service endpoints
     if (s.len >= 7 and (std.mem.startsWith(u8, s, "http://") or std.mem.startsWith(u8, s, "https://"))) endpoint_blk: {
         // Reject well-known namespace/schema URIs
-        if (std.mem.indexOf(u8, s, "www.w3.org") != null or
-            std.mem.indexOf(u8, s, "www.ietf.org") != null or
-            std.mem.indexOf(u8, s, "purl.org") != null or
-            std.mem.indexOf(u8, s, "schemas.xmlsoap.org") != null or
-            std.mem.indexOf(u8, s, "schemas.microsoft.com") != null or
-            std.mem.indexOf(u8, s, "xml.apache.org") != null or
-            std.mem.indexOf(u8, s, "xmlns.") != null or
-            std.mem.indexOf(u8, s, "/XMLSchema") != null or
-            std.mem.indexOf(u8, s, "/xml/ns/") != null)
+        if (scan.contains("www.w3.org") or
+            scan.contains("www.ietf.org") or
+            scan.contains("purl.org") or
+            scan.contains("schemas.xmlsoap.org") or
+            scan.contains("schemas.microsoft.com") or
+            scan.contains("xml.apache.org") or
+            scan.contains("xmlns.") or
+            scan.contains("/XMLSchema") or
+            scan.contains("/xml/ns/"))
         {
             break :endpoint_blk;
         }
         cats_out[count] = "endpoint";
         if (conf_out) |co| co[count] = .medium;
         count += 1;
-        if (std.mem.indexOf(u8, s, "telemetry") != null or std.mem.indexOf(u8, s, "analytics") != null or
-            std.mem.indexOf(u8, s, "tracing") != null or std.mem.indexOf(u8, s, "backtrace") != null or
-            std.mem.indexOf(u8, s, "otlp") != null or std.mem.indexOf(u8, s, "opentelemetry") != null or
-            std.mem.indexOf(u8, s, ":4317") != null or std.mem.indexOf(u8, s, ":4318") != null)
+        if (scan.contains("telemetry") or scan.contains("analytics") or
+            scan.contains("tracing") or scan.contains("backtrace") or
+            scan.contains("otlp") or scan.contains("opentelemetry") or
+            scan.contains(":4317") or scan.contains(":4318"))
         {
             cats_out[count] = "telemetry";
             if (conf_out) |co| co[count] = .high;
@@ -4921,19 +5156,18 @@ fn categorizeCapabilityImpl(s: []const u8, cats_out: *[MAX_CAP_CATS][]const u8, 
     }
     // Build paths
     const mac_user_prefix = "/" ++ "Users/";
-    if (std.mem.indexOf(u8, s, "teamcity") != null or std.mem.indexOf(u8, s, "jenkins") != null or
-        std.mem.startsWith(u8, s, "/private/var/") or std.mem.indexOf(u8, s, mac_user_prefix) != null)
+    if (scan.contains("teamcity") or scan.contains("jenkins") or
+        std.mem.startsWith(u8, s, "/private/var/") or scan.contains(mac_user_prefix))
     {
         cats_out[count] = "build_path";
         if (conf_out) |co| co[count] = .medium;
         count += 1;
     }
-    // Crypto markers — require word-boundary context to avoid false positives
-    // (e.g., "AES" in "AESGetInventory" = Avatar Editor Service, not crypto)
-    const has_pem = std.mem.indexOf(u8, s, "BEGIN") != null and std.mem.indexOf(u8, s, "KEY") != null;
+    // Require word boundaries so longer identifiers do not match.
+    const has_pem = scan.contains("BEGIN") and scan.contains("KEY");
     const has_aes = blk: {
         var idx: usize = 0;
-        while (std.mem.indexOfPos(u8, s, idx, "AES")) |pos| {
+        while (std.mem.findPos(u8, s, idx, "AES")) |pos| {
             const after = pos + 3;
             if (after >= s.len or s[after] == '-' or (s[after] >= '0' and s[after] <= '9') or s[after] == ' ') break :blk true;
             // Allow underscore only when followed by a digit (AES_128, AES_256)
@@ -4944,7 +5178,7 @@ fn categorizeCapabilityImpl(s: []const u8, cats_out: *[MAX_CAP_CATS][]const u8, 
     };
     const has_rsa = blk: {
         var idx: usize = 0;
-        while (std.mem.indexOfPos(u8, s, idx, "RSA")) |pos| {
+        while (std.mem.findPos(u8, s, idx, "RSA")) |pos| {
             const after = pos + 3;
             if (after >= s.len or s[after] == '-' or (s[after] >= '0' and s[after] <= '9') or s[after] == ' ') break :blk true;
             // Allow underscore only when followed by a digit (RSA_2048)
@@ -4953,10 +5187,10 @@ fn categorizeCapabilityImpl(s: []const u8, cats_out: *[MAX_CAP_CATS][]const u8, 
         }
         break :blk false;
     };
-    const has_other_crypto = std.mem.indexOf(u8, s, "ECDSA") != null or
-        std.mem.indexOf(u8, s, "ECDHE") != null or std.mem.indexOf(u8, s, "SHA256") != null or
-        std.mem.indexOf(u8, s, "SHA384") != null or std.mem.indexOf(u8, s, "HMAC") != null or
-        std.mem.indexOf(u8, s, "CHACHA") != null or std.mem.indexOf(u8, s, "POLY1305") != null;
+    const has_other_crypto = scan.contains("ECDSA") or
+        scan.contains("ECDHE") or scan.contains("SHA256") or
+        scan.contains("SHA384") or scan.contains("HMAC") or
+        scan.contains("CHACHA") or scan.contains("POLY1305");
     if (has_pem or has_aes or has_rsa or has_other_crypto) {
         cats_out[count] = "crypto";
         if (conf_out) |co| co[count] = if (has_pem) .high else if (has_other_crypto) .high else .medium;
@@ -4975,18 +5209,18 @@ fn categorizeCapabilityImpl(s: []const u8, cats_out: *[MAX_CAP_CATS][]const u8, 
             std.mem.startsWith(u8, s, "Dummy") or
             std.mem.startsWith(u8, s, "dummy_");
         if (has_debug_prefix) {
-            const has_bypass_verb = std.mem.indexOf(u8, s, "Disable") != null or
-                std.mem.indexOf(u8, s, "Bypass") != null or
-                std.mem.indexOf(u8, s, "Skip") != null or
-                std.mem.indexOf(u8, s, "Override") != null or
-                std.mem.indexOf(u8, s, "Force") != null or
-                std.mem.indexOf(u8, s, "Insecure") != null or
-                std.mem.indexOf(u8, s, "disable") != null or
-                std.mem.indexOf(u8, s, "bypass") != null or
-                std.mem.indexOf(u8, s, "skip") != null or
-                std.mem.indexOf(u8, s, "override") != null or
-                std.mem.indexOf(u8, s, "force") != null or
-                std.mem.indexOf(u8, s, "insecure") != null;
+            const has_bypass_verb = scan.contains("Disable") or
+                scan.contains("Bypass") or
+                scan.contains("Skip") or
+                scan.contains("Override") or
+                scan.contains("Force") or
+                scan.contains("Insecure") or
+                scan.contains("disable") or
+                scan.contains("bypass") or
+                scan.contains("skip") or
+                scan.contains("override") or
+                scan.contains("force") or
+                scan.contains("insecure");
             if (has_bypass_verb) {
                 cats_out[count] = "debug_bypass";
                 if (conf_out) |co| co[count] = .high;
@@ -4997,9 +5231,9 @@ fn categorizeCapabilityImpl(s: []const u8, cats_out: *[MAX_CAP_CATS][]const u8, 
 
     // pii_field: privacy/compliance markers
     if (std.mem.startsWith(u8, s, "pii_") or std.mem.startsWith(u8, s, "PII_") or
-        std.mem.indexOf(u8, s, "GDPR") != null or std.mem.indexOf(u8, s, "CCPA") != null or
-        std.mem.indexOf(u8, s, "HIPAA") != null or std.mem.indexOf(u8, s, "personally_identifiable") != null or
-        std.mem.indexOf(u8, s, "data_subject") != null or std.mem.indexOf(u8, s, "data_protection") != null)
+        scan.contains("GDPR") or scan.contains("CCPA") or
+        scan.contains("HIPAA") or scan.contains("personally_identifiable") or
+        scan.contains("data_subject") or scan.contains("data_protection"))
     {
         cats_out[count] = "pii_field";
         if (conf_out) |co| co[count] = .medium;
@@ -5008,33 +5242,33 @@ fn categorizeCapabilityImpl(s: []const u8, cats_out: *[MAX_CAP_CATS][]const u8, 
 
     // credential: API keys, secrets, passwords, cloud credentials
     {
-        const has_cred = std.mem.indexOf(u8, s, "api_key") != null or
-            std.mem.indexOf(u8, s, "apikey") != null or
-            std.mem.indexOf(u8, s, "ApiKey") != null or
-            std.mem.indexOf(u8, s, "API_KEY") != null or
-            std.mem.indexOf(u8, s, "secret_key") != null or
-            std.mem.indexOf(u8, s, "SecretKey") != null or
-            std.mem.indexOf(u8, s, "SECRET_KEY") != null or
-            std.mem.indexOf(u8, s, "client_secret") != null or
-            std.mem.indexOf(u8, s, "CLIENT_SECRET") != null or
-            isCredentialPassword(s) or
-            std.mem.indexOf(u8, s, "bearer") != null or
-            std.mem.indexOf(u8, s, "BEARER") != null or
-            (std.mem.indexOf(u8, s, "BEGIN PRIVATE KEY") != null) or
-            (std.mem.indexOf(u8, s, "BEGIN RSA PRIVATE") != null) or
-            (std.mem.indexOf(u8, s, "BEGIN EC PRIVATE") != null) or
-            std.mem.indexOf(u8, s, "AWS_SECRET") != null or
-            std.mem.indexOf(u8, s, "AZURE_CLIENT_SECRET") != null or
-            std.mem.indexOf(u8, s, "GOOGLE_APPLICATION_CREDENTIALS") != null;
+        const has_cred = scan.contains("api_key") or
+            scan.contains("apikey") or
+            scan.contains("ApiKey") or
+            scan.contains("API_KEY") or
+            scan.contains("secret_key") or
+            scan.contains("SecretKey") or
+            scan.contains("SECRET_KEY") or
+            scan.contains("client_secret") or
+            scan.contains("CLIENT_SECRET") or
+            isCredentialPassword(&scan) or
+            scan.contains("bearer") or
+            scan.contains("BEARER") or
+            (scan.contains("BEGIN PRIVATE KEY")) or
+            (scan.contains("BEGIN RSA PRIVATE")) or
+            (scan.contains("BEGIN EC PRIVATE")) or
+            scan.contains("AWS_SECRET") or
+            scan.contains("AZURE_CLIENT_SECRET") or
+            scan.contains("GOOGLE_APPLICATION_CREDENTIALS");
         if (has_cred) {
             cats_out[count] = "credential";
             // PEM headers and cloud creds are high confidence; password/bearer are medium
-            const is_high_cred = std.mem.indexOf(u8, s, "BEGIN PRIVATE KEY") != null or
-                std.mem.indexOf(u8, s, "BEGIN RSA PRIVATE") != null or
-                std.mem.indexOf(u8, s, "BEGIN EC PRIVATE") != null or
-                std.mem.indexOf(u8, s, "AWS_SECRET") != null or
-                std.mem.indexOf(u8, s, "AZURE_CLIENT_SECRET") != null or
-                std.mem.indexOf(u8, s, "GOOGLE_APPLICATION_CREDENTIALS") != null;
+            const is_high_cred = scan.contains("BEGIN PRIVATE KEY") or
+                scan.contains("BEGIN RSA PRIVATE") or
+                scan.contains("BEGIN EC PRIVATE") or
+                scan.contains("AWS_SECRET") or
+                scan.contains("AZURE_CLIENT_SECRET") or
+                scan.contains("GOOGLE_APPLICATION_CREDENTIALS");
             if (conf_out) |co| co[count] = if (is_high_cred) .high else .medium;
             count += 1;
         }
@@ -5042,12 +5276,12 @@ fn categorizeCapabilityImpl(s: []const u8, cats_out: *[MAX_CAP_CATS][]const u8, 
 
     // internal_infra: cloud metadata and infra service references
     {
-        const has_infra = std.mem.indexOf(u8, s, "metadata.google.internal") != null or
-            std.mem.indexOf(u8, s, "169.254.169.254") != null or
-            std.mem.indexOf(u8, s, "metadata.azure.com") != null or
-            std.mem.indexOf(u8, s, "AWS_ACCESS_KEY_ID") != null or
-            std.mem.indexOf(u8, s, "AWS_SECRET_ACCESS_KEY") != null or
-            std.mem.indexOf(u8, s, "AWS_SESSION_TOKEN") != null;
+        const has_infra = scan.contains("metadata.google.internal") or
+            scan.contains("169.254.169.254") or
+            scan.contains("metadata.azure.com") or
+            scan.contains("AWS_ACCESS_KEY_ID") or
+            scan.contains("AWS_SECRET_ACCESS_KEY") or
+            scan.contains("AWS_SESSION_TOKEN");
         if (has_infra) {
             cats_out[count] = "internal_infra";
             if (conf_out) |co| co[count] = .high;
@@ -5065,13 +5299,13 @@ fn categorizeCapabilityImpl(s: []const u8, cats_out: *[MAX_CAP_CATS][]const u8, 
     // telemetry_event: analytics event names (product prefix or vendor SDK)
     if (count < cats_out.len) {
         const is_tengu = std.mem.startsWith(u8, s, "tengu_");
-        const has_vendor = std.mem.indexOf(u8, s, "amplitude") != null or
-            std.mem.indexOf(u8, s, "mixpanel") != null or
-            std.mem.indexOf(u8, s, "posthog") != null or
-            std.mem.indexOf(u8, s, "statsig") != null or
-            std.mem.indexOf(u8, s, "datadoghq") != null or
-            std.mem.indexOf(u8, s, "segment.io") != null or
-            std.mem.indexOf(u8, s, "bugsnag") != null;
+        const has_vendor = scan.contains("amplitude") or
+            scan.contains("mixpanel") or
+            scan.contains("posthog") or
+            scan.contains("statsig") or
+            scan.contains("datadoghq") or
+            scan.contains("segment.io") or
+            scan.contains("bugsnag");
         if (is_tengu or has_vendor) {
             cats_out[count] = "telemetry_event";
             if (conf_out) |co| co[count] = if (is_tengu) .high else .medium;
@@ -5110,9 +5344,9 @@ fn categorizeCapabilityImpl(s: []const u8, cats_out: *[MAX_CAP_CATS][]const u8, 
             std.mem.startsWith(u8, s, "gpt-") or
             std.mem.startsWith(u8, s, "gemini-") or
             std.mem.startsWith(u8, s, "text-embedding-") or
-            std.mem.indexOf(u8, s, "anthropic.claude") != null or
-            std.mem.indexOf(u8, s, "models/gemini") != null;
-        if (has_prefix and s.len < 64 and capHasDigit(s) and std.mem.indexOfScalar(u8, s, ' ') == null) {
+            scan.contains("anthropic.claude") or
+            scan.contains("models/gemini");
+        if (has_prefix and s.len < 64 and capHasDigit(s) and std.mem.findScalar(u8, s, ' ') == null) {
             cats_out[count] = "model_id";
             if (conf_out) |co| co[count] = .high;
             count += 1;
@@ -5121,7 +5355,7 @@ fn categorizeCapabilityImpl(s: []const u8, cats_out: *[MAX_CAP_CATS][]const u8, 
 
     // mcp_tool: MCP tool identifiers and JSON-RPC method names
     if (count < cats_out.len) {
-        const is_mcp = std.mem.indexOf(u8, s, "mcp__") != null or
+        const is_mcp = scan.contains("mcp__") or
             std.mem.eql(u8, s, "tools/call") or std.mem.eql(u8, s, "tools/list") or
             std.mem.eql(u8, s, "resources/read") or std.mem.eql(u8, s, "resources/list") or
             std.mem.eql(u8, s, "prompts/get") or std.mem.eql(u8, s, "prompts/list");
@@ -5143,12 +5377,12 @@ fn categorizeCapabilityImpl(s: []const u8, cats_out: *[MAX_CAP_CATS][]const u8, 
     if (count < cats_out.len) {
         const looks_api = s.len >= 4 and s.len < 200 and
             std.mem.startsWith(u8, s, "/") and
-            std.mem.indexOfScalar(u8, s, ' ') == null and
+            std.mem.findScalar(u8, s, ' ') == null and
             !capIsFsPath(s) and
-            (std.mem.indexOf(u8, s, "/api/") != null or
+            (scan.contains("/api/") or
                 std.mem.startsWith(u8, s, "/v1/") or
                 std.mem.startsWith(u8, s, "/v2/") or
-                std.mem.indexOf(u8, s, "/graphql") != null or
+                scan.contains("/graphql") or
                 std.mem.startsWith(u8, s, "/.well-known/") or
                 std.mem.startsWith(u8, s, "/oauth"));
         if (looks_api) {
@@ -5195,8 +5429,8 @@ fn capIsFsPath(s: []const u8) bool {
     for (prefixes) |p| {
         if (std.mem.startsWith(u8, s, p)) return true;
     }
-    return std.mem.indexOf(u8, s, ".dylib") != null or
-        std.mem.indexOf(u8, s, ".framework") != null or
+    return std.mem.find(u8, s, ".dylib") != null or
+        std.mem.find(u8, s, ".framework") != null or
         std.mem.endsWith(u8, s, ".so");
 }
 
@@ -5204,8 +5438,8 @@ fn capIsFsPath(s: []const u8) bool {
 /// parts containing a recognized scope word. Rejects C++ `::`, URLs, `C:` drives.
 fn capIsOAuthScope(s: []const u8) bool {
     if (s.len < 5 or s.len > 48) return false;
-    if (std.mem.indexOf(u8, s, "::") != null) return false;
-    if (std.mem.indexOf(u8, s, "//") != null) return false;
+    if (std.mem.find(u8, s, "::") != null) return false;
+    if (std.mem.find(u8, s, "//") != null) return false;
     var colon_count: usize = 0;
     for (s) |c| {
         if (c == ':') {
@@ -5223,7 +5457,7 @@ fn capIsOAuthScope(s: []const u8) bool {
         ":projects", ":admin",
     };
     for (vocab) |v| {
-        if (std.mem.indexOf(u8, s, v) != null) return true;
+        if (std.mem.find(u8, s, v) != null) return true;
     }
     return false;
 }
@@ -5253,7 +5487,7 @@ fn capConfRank(c: CapConfidence) u8 {
 
 /// Leading identifier token of `s` up to the first delimiter (`_`, `.`, `/`,
 /// `-`, `:`). Prefix-clustering these is a codename detector — a dark-launched
-/// family surfaces as an unexpectedly large shared prefix (e.g. `tengu_`).
+/// family surfaces as an unexpectedly large shared prefix.
 /// Returns null when there's no delimiter or the prefix is too short to matter.
 fn capClusterPrefix(s: []const u8) ?[]const u8 {
     // v7.16 W2 fix: don't cluster URLs — the ':' delimiter would collapse every
@@ -5277,7 +5511,7 @@ fn capClusterPrefix(s: []const u8) ?[]const u8 {
 
 fn handleSearch(ctx: ToolContext, params: std.json.Value) ToolError!ToolResult {
     const start = timestampMs(ctx.io);
-    const max_results: u32 = if (getInt(params, "max_results")) |m| @intCast(@max(m, 0)) else 100;
+    const max_results: u32 = if (getInt(params, "max_results")) |m| clampArg(u32, m, 0) else 100;
 
     // Lenient query parsing:
     // Accept structured: {"type": "name", "pattern": "malloc"}
@@ -5309,7 +5543,7 @@ fn handleSearch(ctx: ToolContext, params: std.json.Value) ToolError!ToolResult {
     const case_insensitive = getBool(params, "case_insensitive") orelse false;
 
     // #12: max_xrefs — filter results by cross-reference count (e.g., max_xrefs=0 finds dead symbols)
-    const max_xrefs: ?u32 = if (getInt(params, "max_xrefs")) |m| @intCast(@max(m, 0)) else null;
+    const max_xrefs: ?u32 = if (getInt(params, "max_xrefs")) |m| clampArg(u32, m, 0) else null;
     var lower_pattern_buf: [1024]u8 = undefined;
     if (case_insensitive and pattern != null) {
         const p = pattern.?;
@@ -5336,11 +5570,8 @@ fn handleSearch(ctx: ToolContext, params: std.json.Value) ToolError!ToolResult {
             return docNotFoundError(ctx, "search");
         }
 
-        // v7.16 W1/W2: dedup categorized strings (same value collapses to one
-        // result with an occurrence `count`) AND scan packed runtime segments
-        // (Bun __BUN etc.) that the pre-extracted string table skips — so
-        // `capabilities` finally sees embedded-JS markers (tengu_*, CLAUDE_CODE_*,
-        // model IDs, /api/... paths) instead of returning 0 on Bun/Electron apps.
+        // Count repeated strings once. Include packed runtime segments
+        // that the pre-extracted string table skips.
         var cap_seen = std.StringHashMap(usize).init(ctx.allocator);
         defer cap_seen.deinit();
         var packed_truncated = false;
@@ -5415,6 +5646,7 @@ fn handleSearch(ctx: ToolContext, params: std.json.Value) ToolError!ToolResult {
             }
         };
 
+        var scanned_docs: usize = 0;
         if (cap_doc_id) |doc_id| {
             const entry = ctx.store.get(doc_id) orelse return docNotFoundError(ctx, "search");
             const eff = resolveEffectiveDb(entry);
@@ -5422,12 +5654,13 @@ fn handleSearch(ctx: ToolContext, params: std.json.Value) ToolError!ToolResult {
             defer eff.db.rw_lock.unlockShared(eff.db.io);
             scanDoc.scan(ctx.allocator, eff.db, &eff.entry.doc, cat_filter, &cap_results, &cap_seen, max_results, null, null, &packed_truncated);
         } else {
-            var doc_it = ctx.store.documents.iterator();
-            while (doc_it.next()) |doc_entry| {
-                const de = doc_entry.value_ptr.*;
+            const docs = try ctx.store.snapshot(ctx.allocator);
+            defer ctx.allocator.free(docs);
+            scanned_docs = docs.len;
+            for (docs) |de| {
                 de.db.rw_lock.lockSharedUncancelable(de.db.io);
                 defer de.db.rw_lock.unlockShared(de.db.io);
-                scanDoc.scan(ctx.allocator, &de.db, &de.doc, cat_filter, &cap_results, &cap_seen, max_results, doc_entry.key_ptr.*, std.fs.path.basename(de.doc.path), &packed_truncated);
+                scanDoc.scan(ctx.allocator, &de.db, &de.doc, cat_filter, &cap_results, &cap_seen, max_results, de.doc.id, std.Io.Dir.path.basename(de.doc.path), &packed_truncated);
             }
         }
 
@@ -5478,7 +5711,7 @@ fn handleSearch(ctx: ToolContext, params: std.json.Value) ToolError!ToolResult {
             cw.writeAll(",\"packed_scan_truncated\":true,\"note\":\"embedded-runtime scan hit the 1,000,000-string cap; some bundle markers may be omitted\"") catch {};
         }
         if (cap_doc_id == null) {
-            cw.print(",\"searched_docs\":{d}", .{ctx.store.documents.count()}) catch {};
+            cw.print(",\"searched_docs\":{d}", .{scanned_docs}) catch {};
         }
         // v7.16 W2: category histogram (occurrence-weighted) + prefix clusters.
         cw.writeAll(",\"category_histogram\":{") catch {};
@@ -5588,7 +5821,7 @@ fn handleSearch(ctx: ToolContext, params: std.json.Value) ToolError!ToolResult {
         const resp = json.errorResponse(ctx.allocator, "search", "offset must be non-negative", 0) catch return ToolError.OutOfMemory;
         return .{ .json_response = resp, .is_error = true };
     }
-    const offset: u32 = @intCast(offset_raw);
+    const offset: u32 = std.math.cast(u32, offset_raw) orelse std.math.maxInt(u32);
 
     // Determine whether to search a single doc or all docs
     const maybe_doc_id = resolveDocId(ctx, params);
@@ -5598,6 +5831,7 @@ fn handleSearch(ctx: ToolContext, params: std.json.Value) ToolError!ToolResult {
         return docNotFoundError(ctx, "search");
     }
 
+    var searched_count: usize = 0;
     var all_results = std.array_list.Managed(types.SearchResult).init(ctx.allocator);
 
     if (maybe_doc_id) |doc_id| {
@@ -5618,7 +5852,7 @@ fn handleSearch(ctx: ToolContext, params: std.json.Value) ToolError!ToolResult {
             var proc_it = eff.db.procedures.iterator();
             while (proc_it.next()) |proc_entry| {
                 if (proc_entry.value_ptr.name) |name| {
-                    if (std.mem.indexOf(u8, name, pattern.?) != null) {
+                    if (std.mem.find(u8, name, pattern.?) != null) {
                         resolved_address = proc_entry.key_ptr.*;
                         break;
                     }
@@ -5627,7 +5861,7 @@ fn handleSearch(ctx: ToolContext, params: std.json.Value) ToolError!ToolResult {
             if (resolved_address == null) {
                 var imp_it = eff.db.imports.iterator();
                 while (imp_it.next()) |imp_entry| {
-                    if (std.mem.indexOf(u8, imp_entry.value_ptr.name, pattern.?) != null) {
+                    if (std.mem.find(u8, imp_entry.value_ptr.name, pattern.?) != null) {
                         // Prefer stub_address (PLT trampoline) — this is what code actually calls.
                         // Fall back to import address (GOT entry) if no stub is known.
                         resolved_address = imp_entry.value_ptr.stub_address orelse imp_entry.key_ptr.*;
@@ -5639,7 +5873,7 @@ fn handleSearch(ctx: ToolContext, params: std.json.Value) ToolError!ToolResult {
 
         // callees_of: use lazy cached callees lookup
         if (query_type == .callees_of and resolved_address != null) {
-            const callees = ensureCalleesCached(eff.entry, eff.db, resolved_address.?, ctx.allocator);
+            const callees = try ensureCalleesCached(eff.entry, eff.db, resolved_address.?);
             for (callees) |callee_addr| {
                 all_results.append(.{
                     .address = applyRebaseDelta(callee_addr, eff.delta),
@@ -5677,10 +5911,10 @@ fn handleSearch(ctx: ToolContext, params: std.json.Value) ToolError!ToolResult {
             }
         }
     } else {
-        // Cross-document search: iterate all loaded documents
-        var doc_it = ctx.store.documents.iterator();
-        while (doc_it.next()) |doc_entry| {
-            const de = doc_entry.value_ptr.*;
+        const docs = try ctx.store.snapshot(ctx.allocator);
+        defer ctx.allocator.free(docs);
+        searched_count = docs.len;
+        for (docs) |de| {
             de.db.rw_lock.lockSharedUncancelable(de.db.io);
             defer de.db.rw_lock.unlockShared(de.db.io);
 
@@ -5690,7 +5924,7 @@ fn handleSearch(ctx: ToolContext, params: std.json.Value) ToolError!ToolResult {
                 var proc_it = de.db.procedures.iterator();
                 while (proc_it.next()) |proc_entry| {
                     if (proc_entry.value_ptr.name) |name| {
-                        if (std.mem.indexOf(u8, name, pattern.?) != null) {
+                        if (std.mem.find(u8, name, pattern.?) != null) {
                             resolved_address = proc_entry.key_ptr.*;
                             break;
                         }
@@ -5699,7 +5933,7 @@ fn handleSearch(ctx: ToolContext, params: std.json.Value) ToolError!ToolResult {
                 if (resolved_address == null) {
                     var imp_it = de.db.imports.iterator();
                     while (imp_it.next()) |imp_entry| {
-                        if (std.mem.indexOf(u8, imp_entry.value_ptr.name, pattern.?) != null) {
+                        if (std.mem.find(u8, imp_entry.value_ptr.name, pattern.?) != null) {
                             resolved_address = imp_entry.key_ptr.*;
                             break;
                         }
@@ -5709,14 +5943,14 @@ fn handleSearch(ctx: ToolContext, params: std.json.Value) ToolError!ToolResult {
 
             // callees_of: use lazy cached callees lookup
             if (query_type == .callees_of and resolved_address != null) {
-                const callees = ensureCalleesCached(de, &de.db, resolved_address.?, ctx.allocator);
+                const callees = try ensureCalleesCached(de, &de.db, resolved_address.?);
                 for (callees) |callee_addr| {
                     all_results.append(.{
                         .address = callee_addr,
                         .match_text = de.db.resolveName(callee_addr) orelse "unknown",
                         .result_type = "callee",
-                        .doc_id = doc_entry.key_ptr.*,
-                        .doc_name = std.fs.path.basename(de.doc.path),
+                        .doc_id = de.doc.id,
+                        .doc_name = std.Io.Dir.path.basename(de.doc.path),
                     }) catch {};
                 }
             } else {
@@ -5732,8 +5966,8 @@ fn handleSearch(ctx: ToolContext, params: std.json.Value) ToolError!ToolResult {
                 const doc_results = de.db.search(ctx.allocator, query) catch continue;
                 for (doc_results) |r| {
                     var result = r;
-                    result.doc_id = doc_entry.key_ptr.*;
-                    result.doc_name = std.fs.path.basename(de.doc.path);
+                    result.doc_id = de.doc.id;
+                    result.doc_name = std.Io.Dir.path.basename(de.doc.path);
                     all_results.append(result) catch {};
                 }
             }
@@ -5838,7 +6072,7 @@ fn handleSearch(ctx: ToolContext, params: std.json.Value) ToolError!ToolResult {
     w.writeAll(if (offset_usize + returned.len < total_count) "true" else "false") catch {};
     // Cross-doc search metadata: how many documents were searched
     if (maybe_doc_id == null) {
-        w.print(",\"searched_docs\":{d}", .{ctx.store.documents.count()}) catch {};
+        w.print(",\"searched_docs\":{d}", .{searched_count}) catch {};
     }
     w.writeAll(",\"results\":[") catch {};
     for (returned, 0..) |r, i| {
@@ -5914,7 +6148,7 @@ fn handleSearch(ctx: ToolContext, params: std.json.Value) ToolError!ToolResult {
                     // missed anything; for raw `string` scans the byte content
                     // truly isn't searched in code, so keep skipping there.
                     if (query_type == .string_refs) {
-                        if (sd_eff.db.xrefs.refs_from.count() > 0) {
+                        if (sd_eff.db.xrefs.count() > 0) {
                             w.writeAll(",\"kind\":\"code\",\"fully_scanned\":true,\"via\":\"xref_index\"") catch {};
                         } else {
                             w.writeAll(",\"kind\":\"code\",\"fully_scanned\":false,\"skipped_reason\":\"xref_index_empty\"") catch {};
@@ -5947,12 +6181,23 @@ fn handleSearch(ctx: ToolContext, params: std.json.Value) ToolError!ToolResult {
     return .{ .json_response = resp, .meta_max_chars = 200_000 };
 }
 
-fn computeSectionEntropy(data: []const u8) f64 {
-    if (data.len == 0) return 0.0;
+const SectionStats = struct { entropy: f64, zeros: usize };
+
+fn sectionStats(data: []const u8) SectionStats {
+    if (data.len == 0) return .{ .entropy = 0, .zeros = 0 };
     var freq: [256]u32 = @splat(0);
-    for (data) |byte| {
-        freq[byte] += 1;
+    var pos: usize = 0;
+    if (data.len >= 4096) {
+        // Separate counters let repeated bytes advance independently.
+        // Merge before summing to preserve the original floating-point order.
+        var lanes: [3][256]u32 = @splat(@splat(0));
+        while (pos + 4 <= data.len) : (pos += 4) {
+            freq[data[pos]] += 1;
+            inline for (0..3) |i| lanes[i][data[pos + i + 1]] += 1;
+        }
+        for (&freq, 0..) |*sum, i| sum.* += lanes[0][i] + lanes[1][i] + lanes[2][i];
     }
+    for (data[pos..]) |byte| freq[byte] += 1;
     var entropy: f64 = 0.0;
     const total: f64 = @floatFromInt(data.len);
     for (freq) |count| {
@@ -5961,7 +6206,23 @@ fn computeSectionEntropy(data: []const u8) f64 {
             entropy -= p * std.math.log2(p);
         }
     }
-    return entropy;
+    return .{ .entropy = entropy, .zeros = freq[0] };
+}
+
+test "section statistics include all lanes and the trailing bytes" {
+    const t = std.testing;
+    try t.expectEqual(@as(f64, 0), sectionStats("").entropy);
+    var data: [8195]u8 = undefined;
+    for (&data, 0..) |*b, i| b.* = @truncate(i);
+    for ([_]usize{ 0, 1, 2, 3 }) |tail| {
+        const stats = sectionStats(data[0 .. 8192 + tail]);
+        try t.expectEqual(@as(usize, if (tail == 0) 32 else 33), stats.zeros);
+        if (tail == 0) try t.expectEqual(@as(f64, 8), stats.entropy);
+    }
+    @memset(&data, 0);
+    const flat = sectionStats(&data);
+    try t.expectEqual(@as(f64, 0), flat.entropy);
+    try t.expectEqual(data.len, flat.zeros);
 }
 
 fn handleGetSegments(ctx: ToolContext, params: std.json.Value) ToolError!ToolResult {
@@ -6003,7 +6264,7 @@ fn handleGetSegments(ctx: ToolContext, params: std.json.Value) ToolError!ToolRes
                 const end = sect.file_offset + sect.length;
                 if (end <= eff.entry.doc.data.len) {
                     const section_data = eff.entry.doc.data[sect.file_offset..end];
-                    const ent = computeSectionEntropy(section_data);
+                    const ent = sectionStats(section_data).entropy;
                     w.print(",\"entropy\":{d:.2}", .{ent}) catch {};
                 }
             }
@@ -6024,12 +6285,12 @@ fn handleGetCallGraph(ctx: ToolContext, params: std.json.Value) ToolError!ToolRe
     const doc_id: u64 = resolveDocId(ctx, params) orelse {
         return docNotFoundErrorFull(ctx, "get_call_graph", params);
     };
-    const root: u64 = @intCast(getInt(params, "root") orelse getInt(params, "address") orelse {
+    const root: u64 = @bitCast(getInt(params, "root") orelse getInt(params, "address") orelse {
         const resp = json.errorResponse(ctx.allocator, "get_call_graph", "missing required parameter: root", 0) catch return ToolError.OutOfMemory;
         return .{ .json_response = resp, .is_error = true };
     });
-    const depth: u32 = if (getInt(params, "depth")) |d| @min(@as(u32, @intCast(d)), 5) else 5;
-    const max_nodes: usize = if (getInt(params, "max_nodes")) |m| @intCast(@max(m, 1)) else 200;
+    const depth: u32 = if (getInt(params, "depth")) |d| @min(clampArg(u32, d, 0), 5) else 5;
+    const max_nodes: usize = if (getInt(params, "max_nodes")) |m| clampArg(usize, m, 1) else 200;
     const direction_str = getString(params, "direction") orelse "forward";
 
     // Parse include flags for inline node details
@@ -6068,17 +6329,20 @@ fn handleGetCallGraph(ctx: ToolContext, params: std.json.Value) ToolError!ToolRe
     var queue = std.array_list.Managed(struct { addr: u64, depth: u32 }).init(ctx.allocator);
     defer queue.deinit();
 
+    // Mark nodes when enqueued so each is visited once at its shortest
+    // depth. A head index avoids shifting the queue after every visit.
+    visited.put(eff_root, {}) catch {};
     queue.append(.{ .addr = eff_root, .depth = 0 }) catch {};
 
     var nodes_truncated = false;
-    while (queue.items.len > 0) {
-        const item = queue.orderedRemove(0);
-        if (visited.contains(item.addr)) continue;
+    var head: usize = 0;
+    while (head < queue.items.len) {
+        const item = queue.items[head];
+        head += 1;
         if (nodes.items.len >= max_nodes) {
             nodes_truncated = true;
             break;
         }
-        visited.put(item.addr, {}) catch continue;
 
         nodes.append(.{
             .address = item.addr,
@@ -6089,31 +6353,12 @@ fn handleGetCallGraph(ctx: ToolContext, params: std.json.Value) ToolError!ToolRe
         if (item.depth >= depth) continue;
 
         if (forward) {
-            // Follow callees: use pre-built call_index for O(1) lookup per proc.
-            if (eff.entry.call_index) |ci| {
-                if (ci.get(item.addr)) |callees| {
-                    for (callees) |callee_addr| {
-                        {
-                            const ek = @as(u128, item.addr) << 64 | callee_addr;
-                            if (!edge_set.contains(ek)) {
-                                edge_set.put(ek, {}) catch {};
-                                graph_edges.append(.{ .from = item.addr, .to = callee_addr }) catch {};
-                            }
-                        }
-                        if (!visited.contains(callee_addr)) {
-                            queue.append(.{ .addr = callee_addr, .depth = item.depth + 1 }) catch {};
-                        }
-                    }
-                }
-            } else {
-                // Lazily build and cache callees for this procedure
-                const callees = ensureCalleesCached(eff.entry, eff.db, item.addr, ctx.allocator);
-                for (callees) |callee_addr| {
-                    graph_edges.append(.{ .from = item.addr, .to = callee_addr }) catch {};
-                    if (!visited.contains(callee_addr)) {
-                        queue.append(.{ .addr = callee_addr, .depth = item.depth + 1 }) catch {};
-                    }
-                }
+            for (try ensureCalleesCached(eff.entry, eff.db, item.addr)) |callee_addr| {
+                const ek = @as(u128, item.addr) << 64 | callee_addr;
+                const edge = edge_set.getOrPut(ek) catch continue;
+                if (!edge.found_existing) graph_edges.append(.{ .from = item.addr, .to = callee_addr }) catch {};
+                const seen = visited.getOrPut(callee_addr) catch continue;
+                if (!seen.found_existing) queue.append(.{ .addr = callee_addr, .depth = item.depth + 1 }) catch {};
             }
         }
         if (backward) {
@@ -6130,9 +6375,8 @@ fn handleGetCallGraph(ctx: ToolContext, params: std.json.Value) ToolError!ToolRe
                             graph_edges.append(.{ .from = caller_addr, .to = item.addr }) catch {};
                         }
                     }
-                    if (!visited.contains(caller_addr)) {
-                        queue.append(.{ .addr = caller_addr, .depth = item.depth + 1 }) catch {};
-                    }
+                    const seen = visited.getOrPut(caller_addr) catch continue;
+                    if (!seen.found_existing) queue.append(.{ .addr = caller_addr, .depth = item.depth + 1 }) catch {};
                 }
             }
         }
@@ -6159,11 +6403,7 @@ fn handleGetCallGraph(ctx: ToolContext, params: std.json.Value) ToolError!ToolRe
                     w.print(",\"size\":{d}", .{proc.size}) catch {};
                 }
                 if (inc_calls) {
-                    // Use call_index for O(1) lookup (C2 fix)
-                    const callees: []const u64 = if (eff.entry.call_index) |ci|
-                        (ci.get(node.address) orelse &[_]u64{})
-                    else
-                        proc.calls;
+                    const callees = try ensureCalleesCached(eff.entry, eff.db, node.address);
                     if (callees.len > 0) {
                         w.writeAll(",\"calls\":[") catch {};
                         for (callees, 0..) |callee, ci_idx| {
@@ -6263,7 +6503,7 @@ fn handleGetCfg(ctx: ToolContext, params: std.json.Value) ToolError!ToolResult {
     const doc_id: u64 = resolveDocId(ctx, params) orelse {
         return docNotFoundErrorFull(ctx, "get_cfg", params);
     };
-    const func_addr: u64 = @intCast(getInt(params, "function_address") orelse getInt(params, "address") orelse getInt(params, "addr") orelse {
+    const func_addr: u64 = @bitCast(getInt(params, "function_address") orelse getInt(params, "address") orelse getInt(params, "addr") orelse {
         const resp = json.errorResponse(ctx.allocator, "get_cfg", "missing required parameter: function_address", 0) catch return ToolError.OutOfMemory;
         return .{ .json_response = resp, .is_error = true };
     });
@@ -6302,7 +6542,7 @@ fn handleGetCfg(ctx: ToolContext, params: std.json.Value) ToolError!ToolResult {
 
     const final_cfg = cfg_result orelse {
         // #13: include the address that failed
-        const err_msg = std.fmt.allocPrint(ctx.allocator, "no CFG available for address 0x{x}", .{func_addr}) catch "no CFG available for address";
+        const err_msg = ctx.allocator.print("no CFG available for address 0x{x}", .{func_addr}) catch "no CFG available for address";
         const resp = json.errorResponse(ctx.allocator, "get_cfg", err_msg, 0) catch return ToolError.OutOfMemory;
         return .{ .json_response = resp, .is_error = true };
     };
@@ -6503,7 +6743,7 @@ fn handleGetXrefs(ctx: ToolContext, params: std.json.Value) ToolError!ToolResult
     };
     defer ctx.allocator.free(addresses);
     const direction_str = getString(params, "direction") orelse "bidirectional";
-    const max_results: usize = if (getInt(params, "max_results")) |m| @intCast(@max(m, 1)) else 200;
+    const max_results: usize = if (getInt(params, "max_results")) |m| clampArg(usize, m, 1) else 200;
 
     const entry = ctx.store.get(doc_id) orelse return docNotFoundError(ctx, "get_xrefs");
     const eff = resolveEffectiveDb(entry);
@@ -6641,7 +6881,7 @@ fn handleLift(ctx: ToolContext, params: std.json.Value) ToolError!ToolResult {
         }
 
         const label_copy = if (dylib_fallback and proc != null)
-            std.fmt.allocPrint(ctx.allocator, "0x0 (dylib fallback -> 0x{x})", .{proc.?.entry}) catch "0x0 (dylib fallback)"
+            ctx.allocator.print("0x0 (dylib fallback -> 0x{x})", .{proc.?.entry}) catch "0x0 (dylib fallback)"
         else
             ctx.allocator.dupe(u8, addrStr(&addr_buf, addr)) catch "?";
 
@@ -6656,7 +6896,7 @@ fn handleLift(ctx: ToolContext, params: std.json.Value) ToolError!ToolResult {
             };
             items.append(.{ .input = label_copy, .success = true, .result = result_json, .time_ms = timestampMs(ctx.io) - item_start }) catch {};
         } else {
-            const err_msg = std.fmt.allocPrint(ctx.allocator, "no procedure at address 0x{x}", .{addr}) catch "no procedure at address";
+            const err_msg = ctx.allocator.print("no procedure at address 0x{x}", .{addr}) catch "no procedure at address";
             items.append(.{ .input = label_copy, .success = false, .err = err_msg, .time_ms = timestampMs(ctx.io) - item_start }) catch {};
         }
     }
@@ -6889,17 +7129,17 @@ fn handleAnnotate(ctx: ToolContext, params: std.json.Value) ToolError!ToolResult
     var ops = std.array_list.Managed(types.AnnotateOp).init(ctx.allocator);
     for (ops_array.array.items, 0..) |op_val, op_idx| {
         const op_str = getString(op_val, "op") orelse {
-            const err_msg = std.fmt.allocPrint(ctx.allocator, "operation {d}: missing 'op' field", .{op_idx}) catch "missing 'op' field";
+            const err_msg = ctx.allocator.print("operation {d}: missing 'op' field", .{op_idx}) catch "missing 'op' field";
             const resp = json.errorResponse(ctx.allocator, "annotate", err_msg, 0) catch return ToolError.OutOfMemory;
             return .{ .json_response = resp, .is_error = true };
         };
-        const address: u64 = @intCast(getInt(op_val, "address") orelse {
-            const err_msg = std.fmt.allocPrint(ctx.allocator, "operation {d}: missing 'address' field", .{op_idx}) catch "missing 'address' field";
+        const address: u64 = @bitCast(getInt(op_val, "address") orelse {
+            const err_msg = ctx.allocator.print("operation {d}: missing 'address' field", .{op_idx}) catch "missing 'address' field";
             const resp = json.errorResponse(ctx.allocator, "annotate", err_msg, 0) catch return ToolError.OutOfMemory;
             return .{ .json_response = resp, .is_error = true };
         });
         const value = getString(op_val, "value") orelse {
-            const err_msg = std.fmt.allocPrint(ctx.allocator, "operation {d}: missing 'value' field", .{op_idx}) catch "missing 'value' field";
+            const err_msg = ctx.allocator.print("operation {d}: missing 'value' field", .{op_idx}) catch "missing 'value' field";
             const resp = json.errorResponse(ctx.allocator, "annotate", err_msg, 0) catch return ToolError.OutOfMemory;
             return .{ .json_response = resp, .is_error = true };
         };
@@ -6915,7 +7155,7 @@ fn handleAnnotate(ctx: ToolContext, params: std.json.Value) ToolError!ToolResult
         else if (std.ascii.eqlIgnoreCase(op_str, "remove_tag") or std.ascii.eqlIgnoreCase(op_str, "untag"))
             .remove_tag
         else {
-            const err_msg = std.fmt.allocPrint(ctx.allocator, "operation {d}: unknown op '{s}'. Valid: set_name, set_comment, add_tag, set_type, remove_tag (aliases: rename, comment, tag, type, untag)", .{ op_idx, op_str }) catch "unknown op type";
+            const err_msg = ctx.allocator.print("operation {d}: unknown op '{s}'. Valid: set_name, set_comment, add_tag, set_type, remove_tag (aliases: rename, comment, tag, type, untag)", .{ op_idx, op_str }) catch "unknown op type";
             const resp = json.errorResponse(ctx.allocator, "annotate", err_msg, 0) catch return ToolError.OutOfMemory;
             return .{ .json_response = resp, .is_error = true };
         };
@@ -6934,94 +7174,73 @@ fn handleAnnotate(ctx: ToolContext, params: std.json.Value) ToolError!ToolResult
     for (ops.items) |op| {
         const check_addr = if (eff.delta != 0) removeRebaseDelta(op.address, eff.delta) else op.address;
         if (!isAddressInMutableSegments(check_addr, eff.entry.doc.segments)) {
-            const err_msg = std.fmt.allocPrint(ctx.allocator, "address 0x{x} is outside all known segments; use get_segments to see valid ranges", .{op.address}) catch "address outside segments";
+            const err_msg = ctx.allocator.print("address 0x{x} is outside all known segments; use get_segments to see valid ranges", .{op.address}) catch "address outside segments";
             const resp = json.errorResponse(ctx.allocator, "annotate", err_msg, 0) catch return ToolError.OutOfMemory;
             return .{ .json_response = resp, .is_error = true };
         }
     }
 
-    // Snapshot annotation state for rollback on failure.
-    // Clone the annotations map so we can restore it if any operation fails.
-    var snapshot = std.AutoHashMap(u64, std.array_list.Managed(types.Annotation)).init(ctx.allocator);
-    defer snapshot.deinit();
-    {
-        var snap_it = entry.db.annotations.iterator();
-        while (snap_it.next()) |ann_entry| {
-            var cloned = std.array_list.Managed(types.Annotation).init(ctx.allocator);
-            cloned.appendSlice(ann_entry.value_ptr.items) catch {};
-            snapshot.put(ann_entry.key_ptr.*, cloned) catch {};
-        }
+    // Copy anything that outlives the request before changing the database.
+    // A name on a rebased view must survive that view being closed.
+    const session = try entry.keep().dupe(u8, ctx.session_id);
+    var names: u32 = 0;
+    for (ops.items) |*op| {
+        if (op.op_type == .set_name) names += 1;
+        const owner = if (op.op_type == .set_name) eff.entry else entry;
+        op.value = try owner.keep().dupe(u8, op.value);
     }
+    if (names != 0) try eff.db.symbols.ensureUnusedCapacity(names);
 
-    // Apply all operations atomically with rollback.
+    // Appends can be rolled back in reverse order, including multiple writes
+    // at the same address. Publish names only after every append succeeds.
     const now = runtime.awakeMillis(ctx.io);
-    var applied: usize = 0;
-    var tx_failed = false;
-    // Track symbol writes to parent DB for rollback.
-    var symbol_writes = std.array_list.Managed(u64).init(ctx.allocator);
-    defer symbol_writes.deinit();
-
-    for (ops.items) |op| {
+    const revision = entry.db.snapshot_id;
+    for (ops.items, 0..) |op, index| {
         const kind: types.AnnotationKind = switch (op.op_type) {
             .set_name => .name,
             .set_comment => .comment,
-            .add_tag => .tag,
+            .add_tag, .remove_tag => .tag,
             .set_type => .type_override,
-            .remove_tag => .tag,
         };
-
         entry.db.addAnnotation(.{
             .address = op.address,
             .kind = kind,
             .value = op.value,
-            .session_id = ctx.session_id,
+            .session_id = session,
             .timestamp = now,
         }) catch {
-            tx_failed = true;
-            break;
+            if (entry.db.annotations.getPtr(op.address)) |list| {
+                if (list.items.len == 0) {
+                    list.deinit();
+                    _ = entry.db.annotations.remove(op.address);
+                }
+            }
+            var i = index;
+            while (i != 0) {
+                i -= 1;
+                const addr = ops.items[i].address;
+                const list = entry.db.annotations.getPtr(addr).?;
+                _ = list.pop();
+                if (list.items.len == 0) {
+                    list.deinit();
+                    _ = entry.db.annotations.remove(addr);
+                }
+            }
+            entry.db.snapshot_id = revision;
+            return ToolError.OutOfMemory;
         };
-
-        if (op.op_type == .set_name) {
-            // Store symbol at the effective (un-rebased) address so that
-            // procedures search can find it via symbols.get(proc.entry).
-            const sym_addr = removeRebaseDelta(op.address, eff.delta);
-            eff.db.addSymbol(sym_addr, op.value) catch {};
-            symbol_writes.append(sym_addr) catch {};
-        }
-        applied += 1;
     }
-
-    // Rollback on failure: restore annotations from snapshot + undo symbol writes
-    if (tx_failed) {
-        // Undo symbol writes to parent DB
-        for (symbol_writes.items) |sym_addr| {
-            eff.db.removeSymbol(sym_addr);
-        }
-
-        // Clear current annotations and restore snapshot
-        var clear_it = entry.db.annotations.valueIterator();
-        while (clear_it.next()) |list| {
-            list.deinit();
-        }
-        entry.db.annotations.clearAndFree();
-
-        var restore_it = snapshot.iterator();
-        while (restore_it.next()) |snap_entry| {
-            entry.db.annotations.put(snap_entry.key_ptr.*, snap_entry.value_ptr.*) catch {};
-        }
-        // Prevent snapshot deinit from freeing the restored lists
-        snapshot.clearRetainingCapacity();
-
-        const rollback_msg = std.fmt.allocPrint(ctx.allocator, "transaction rolled back: operation {d} of {d} failed", .{ applied + 1, ops.items.len }) catch "transaction rolled back";
-        const resp = json.errorResponse(ctx.allocator, "annotate", rollback_msg, 0) catch return ToolError.OutOfMemory;
-        return .{ .json_response = resp, .is_error = true };
+    for (ops.items) |op| {
+        if (op.op_type != .set_name) continue;
+        eff.db.symbols.putAssumeCapacity(removeRebaseDelta(op.address, eff.delta), op.value);
     }
+    if (names != 0 and is_rebased) eff.db.snapshot_id +%= 1;
 
     const elapsed = timestampMs(ctx.io) - start;
     const resp = json.successResponse(
         ctx.allocator,
         "annotate",
-        std.fmt.allocPrint(ctx.allocator, "{{\"applied\":{d}}}", .{ops.items.len}) catch "{\"applied\":0}",
+        ctx.allocator.print("{{\"applied\":{d}}}", .{ops.items.len}) catch "{\"applied\":0}",
         elapsed,
     ) catch return ToolError.OutOfMemory;
     return .{ .json_response = resp };
@@ -7043,7 +7262,7 @@ fn handleSaveProject(ctx: ToolContext, params: std.json.Value) ToolError!ToolRes
     defer eff.db.rw_lock.unlockShared(eff.db.io);
 
     const file = std.Io.Dir.cwd().createFile(ctx.io, path, .{}) catch |err| {
-        const err_msg = std.fmt.allocPrint(ctx.allocator, "cannot create '{s}': {s}", .{ path, @errorName(err) }) catch "cannot create file";
+        const err_msg = ctx.allocator.print("cannot create '{s}': {s}", .{ path, @errorName(err) }) catch "cannot create file";
         const resp = json.errorResponse(ctx.allocator, path, err_msg, 0) catch return ToolError.OutOfMemory;
         // v7.11 W6: surface save_project error as a notification.
         ctx.emitLog("error", "phora.project", "save_project failed to create file", "");
@@ -7071,6 +7290,7 @@ fn handleSaveProject(ctx: ToolContext, params: std.json.Value) ToolError!ToolRes
     var source_digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(save_doc.data, &source_digest, .{});
     const source_hex = std.fmt.bytesToHex(source_digest, .lower);
+    if (save_doc.mapped_only) w.writeAll(",\"mapped_only\":true") catch return ToolError.WriteFailed;
     w.writeAll(",\"source_sha256\":") catch {};
     json.writeJsonString(w, &source_hex) catch {};
 
@@ -7203,22 +7423,19 @@ fn handleSaveProject(ctx: ToolContext, params: std.json.Value) ToolError!ToolRes
         var xref_seen = std.HashMap(XrefKey, void, XrefKeyCtx, 80).init(ctx.allocator);
         defer xref_seen.deinit();
         var xref_first = true;
-        var xref_it = eff.db.xrefs.refs_from.iterator();
-        while (xref_it.next()) |xref_entry| {
-            for (xref_entry.value_ptr.items) |xref| {
-                const key = XrefKey{ .from = xref.from, .to = xref.to, .kind = @backingInt(xref.xref_type) };
-                if (xref_seen.contains(key)) continue;
-                xref_seen.put(key, {}) catch {};
-                if (!xref_first) w.writeByte(',') catch {};
-                xref_first = false;
-                w.writeAll("{\"f\":") catch {};
-                json.writeAddress(w, xref.from) catch {};
-                w.writeAll(",\"t\":") catch {};
-                json.writeAddress(w, xref.to) catch {};
-                w.writeAll(",\"k\":\"") catch {};
-                w.writeAll(@tagName(xref.xref_type)) catch {};
-                w.writeAll("\"}") catch {};
-            }
+        for (eff.db.xrefs.all()) |xref| {
+            const key = XrefKey{ .from = xref.from, .to = xref.to, .kind = @backingInt(xref.xref_type) };
+            if (xref_seen.contains(key)) continue;
+            xref_seen.put(key, {}) catch {};
+            if (!xref_first) w.writeByte(',') catch {};
+            xref_first = false;
+            w.writeAll("{\"f\":") catch {};
+            json.writeAddress(w, xref.from) catch {};
+            w.writeAll(",\"t\":") catch {};
+            json.writeAddress(w, xref.to) catch {};
+            w.writeAll(",\"k\":\"") catch {};
+            w.writeAll(@tagName(xref.xref_type)) catch {};
+            w.writeAll("\"}") catch {};
         }
     }
     w.writeByte(']') catch {};
@@ -7226,7 +7443,12 @@ fn handleSaveProject(ctx: ToolContext, params: std.json.Value) ToolError!ToolRes
     w.writeByte('}') catch {};
 
     const elapsed = timestampMs(ctx.io) - start;
-    const result_str = std.fmt.allocPrint(ctx.allocator, "{{\"success\":true,\"path\":\"{s}\"}}", .{path}) catch return ToolError.OutOfMemory;
+    // Escape the caller-supplied path: a quote or backslash in it used to produce invalid JSON.
+    var path_json: std.Io.Writer.Allocating = .init(ctx.allocator);
+    path_json.writer.writeAll("{\"success\":true,\"path\":") catch return ToolError.OutOfMemory;
+    json.writeJsonString(&path_json.writer, path) catch return ToolError.OutOfMemory;
+    path_json.writer.writeByte('}') catch return ToolError.OutOfMemory;
+    const result_str = path_json.toOwnedSlice() catch return ToolError.OutOfMemory;
     const resp = json.successResponse(ctx.allocator, path, result_str, elapsed) catch return ToolError.OutOfMemory;
     return .{ .json_response = resp };
 }
@@ -7239,8 +7461,14 @@ fn handleLoadProject(ctx: ToolContext, params: std.json.Value) ToolError!ToolRes
     };
 
     // Read the .phora file.
+    if (overMemoryBudget(ctx.allocator)) |msg| return memoryBudgetResult(ctx, path, msg);
+    if (nonRegularFileReason(ctx.io, path)) |why| {
+        const err_msg = ctx.allocator.print("cannot load project '{s}': it {s}", .{ path, why }) catch "not a regular file";
+        const resp = json.errorResponse(ctx.allocator, path, err_msg, 0) catch return ToolError.OutOfMemory;
+        return .{ .json_response = resp, .is_error = true };
+    }
     const file = std.Io.Dir.cwd().openFile(ctx.io, path, .{}) catch |err| {
-        const err_msg = std.fmt.allocPrint(ctx.allocator, "cannot open '{s}': {s}", .{ path, @errorName(err) }) catch "cannot open project file";
+        const err_msg = ctx.allocator.print("cannot open '{s}': {s}", .{ path, @errorName(err) }) catch "cannot open project file";
         const resp = json.errorResponse(ctx.allocator, path, err_msg, 0) catch return ToolError.OutOfMemory;
         // v7.11 W6: surface load_project open error as a notification.
         ctx.emitLog("error", "phora.project", "load_project: cannot open project file", "");
@@ -7249,7 +7477,7 @@ fn handleLoadProject(ctx: ToolContext, params: std.json.Value) ToolError!ToolRes
     defer file.close(ctx.io);
 
     const data = readNativeFileToEndAlloc(file, ctx.io, ctx.allocator, max_binary_size) catch |err| {
-        const err_msg = std.fmt.allocPrint(ctx.allocator, "cannot read '{s}': {s}", .{ path, @errorName(err) }) catch "read error";
+        const err_msg = ctx.allocator.print("cannot read '{s}': {s}", .{ path, @errorName(err) }) catch "read error";
         const resp = json.errorResponse(ctx.allocator, path, err_msg, 0) catch return ToolError.OutOfMemory;
         ctx.emitLog("error", "phora.project", "load_project: read error", "");
         return .{ .json_response = resp, .is_error = true };
@@ -7262,6 +7490,10 @@ fn handleLoadProject(ctx: ToolContext, params: std.json.Value) ToolError!ToolRes
         return .{ .json_response = resp, .is_error = true };
     };
     const root = parsed.value;
+    if (root != .object) {
+        const resp = json.errorResponse(ctx.allocator, path, "not a Phora project (top-level JSON is not an object)", 0) catch return ToolError.OutOfMemory;
+        return .{ .json_response = resp, .is_error = true };
+    }
 
     // v7.15.0 B1: doc/db/path/data live on store_alloc so the doc survives
     // arena teardown. Note: this handler reads many fields out of the parsed
@@ -7275,10 +7507,15 @@ fn handleLoadProject(ctx: ToolContext, params: std.json.Value) ToolError!ToolRes
 
     // Restore the original binary path and re-read bytes for on-demand decoding
     const orig_path_raw = getString(root, "path") orelse path;
-    const orig_path = store_alloc.dupe(u8, orig_path_raw) catch return ToolError.OutOfMemory;
+    const orig_path = store_alloc.dupe(u8, orig_path_raw) catch {
+        store_alloc.destroy(entry);
+        return ToolError.OutOfMemory;
+    };
     var binary_data: []const u8 = &.{};
     var reload_warning: ?[]const u8 = null;
-    if (std.Io.Dir.cwd().openFile(ctx.io, orig_path, .{})) |reload_file| {
+    if (nonRegularFileReason(ctx.io, orig_path)) |_| {
+        reload_warning = "saved binary path is not a regular file; disassembly unavailable";
+    } else if (std.Io.Dir.cwd().openFile(ctx.io, orig_path, .{})) |reload_file| {
         defer reload_file.close(ctx.io);
         binary_data = readNativeFileToEndAlloc(reload_file, ctx.io, store_alloc, MAX_BINARY_SIZE) catch blk: {
             reload_warning = "original binary too large or unreadable; disassembly unavailable";
@@ -7299,7 +7536,14 @@ fn handleLoadProject(ctx: ToolContext, params: std.json.Value) ToolError!ToolRes
     entry.* = .{
         .doc = types.Document.init(store_alloc, doc_id, orig_path, binary_data),
         .db = Database.init(store_alloc, ctx.io),
+        .project_strings = std.heap.ArenaAllocator.init(store_alloc),
     };
+    var published = false;
+    errdefer if (!published) teardownDocumentEntry(store_alloc, entry);
+    // Every string kept from the project JSON is copied into the document's own arena; the parsed
+    // JSON itself is freed with the request (see DocumentEntry.project_strings).
+    const keep_arena = &entry.project_strings.?;
+    const keep = keep_arena.allocator();
 
     // Restore format and arch
     if (getString(root, "format")) |fmt| {
@@ -7308,18 +7552,20 @@ fn handleLoadProject(ctx: ToolContext, params: std.json.Value) ToolError!ToolRes
     if (getString(root, "arch")) |arch| {
         if (eql(arch, "arm64")) entry.doc.arch = .arm64 else if (eql(arch, "x86_64")) entry.doc.arch = .x86_64 else if (eql(arch, "arm32")) entry.doc.arch = .arm32 else if (eql(arch, "x86")) entry.doc.arch = .x86 else if (eql(arch, "mips32")) entry.doc.arch = .mips32;
     }
-    entry.doc.entry_point = @intCast(getInt(root, "entry_point") orelse 0);
+    entry.doc.entry_point = getU64(root, "entry_point") orelse 0;
     entry.doc.gp_value = if (getInt(root, "gp_value")) |g| @as(?u64, @bitCast(g)) else null;
 
     // Restore segments
     if (getArray(root, "segments")) |segs_arr| {
-        var segments = std.array_list.Managed(types.Segment).init(ctx.allocator);
+        // store_alloc, not the request arena: teardownDocumentEntry frees segments and sections
+        // with store_alloc, and they must outlive this call.
+        var segments = std.array_list.Managed(types.Segment).init(store_alloc);
         for (segs_arr.array.items) |sv| {
-            const seg_name = getString(sv, "name") orelse continue;
-            const seg_start: u64 = @intCast(getInt(sv, "start") orelse continue);
-            const seg_length: u64 = @intCast(getInt(sv, "length") orelse 0);
-            const seg_file_offset: u64 = @intCast(getInt(sv, "file_offset") orelse 0);
-            const seg_file_size: u64 = @intCast(getInt(sv, "file_size") orelse 0);
+            const seg_name = keep.dupe(u8, getString(sv, "name") orelse continue) catch return ToolError.OutOfMemory;
+            const seg_start: u64 = getU64(sv, "start") orelse continue;
+            const seg_length: u64 = getU64(sv, "length") orelse 0;
+            const seg_file_offset: u64 = getU64(sv, "file_offset") orelse 0;
+            const seg_file_size: u64 = getU64(sv, "file_size") orelse 0;
 
             // Parse permissions
             var perms = types.SegmentPermissions{};
@@ -7330,14 +7576,14 @@ fn handleLoadProject(ctx: ToolContext, params: std.json.Value) ToolError!ToolRes
             }
 
             // Parse sections
-            var sections = std.array_list.Managed(types.Section).init(ctx.allocator);
+            var sections = std.array_list.Managed(types.Section).init(store_alloc);
             if (getArray(sv, "sections")) |secs_arr| {
                 for (secs_arr.array.items) |secv| {
-                    const sec_name = getString(secv, "name") orelse continue;
-                    const sec_start: u64 = @intCast(getInt(secv, "start") orelse continue);
-                    const sec_length: u64 = @intCast(getInt(secv, "length") orelse 0);
-                    const sec_file_offset: u64 = @intCast(getInt(secv, "file_offset") orelse 0);
-                    const sec_alignment: u32 = @intCast(getInt(secv, "alignment") orelse 0);
+                    const sec_name = keep.dupe(u8, getString(secv, "name") orelse continue) catch return ToolError.OutOfMemory;
+                    const sec_start: u64 = getU64(secv, "start") orelse continue;
+                    const sec_length: u64 = getU64(secv, "length") orelse 0;
+                    const sec_file_offset: u64 = getU64(secv, "file_offset") orelse 0;
+                    const sec_alignment: u32 = std.math.cast(u32, getU64(secv, "alignment") orelse 0) orelse 0;
                     sections.append(.{
                         .name = sec_name,
                         .start = sec_start,
@@ -7398,11 +7644,11 @@ fn handleLoadProject(ctx: ToolContext, params: std.json.Value) ToolError!ToolRes
     defer ann_name_addrs.deinit();
     if (getArray(root, "annotations")) |anns_pre| {
         for (anns_pre.array.items) |av| {
-            const ann_addr_pre: u64 = @intCast(getInt(av, "address") orelse continue);
+            const ann_addr_pre: u64 = getU64(av, "address") orelse continue;
             const ann_val_pre = getString(av, "value") orelse continue;
             const kind_str_pre = getString(av, "kind") orelse "comment";
             if (eql(kind_str_pre, "name")) {
-                ann_name_addrs.put(ann_addr_pre, ann_val_pre) catch {};
+                ann_name_addrs.put(ann_addr_pre, keep.dupe(u8, ann_val_pre) catch return ToolError.OutOfMemory) catch {};
             }
         }
     }
@@ -7410,9 +7656,14 @@ fn handleLoadProject(ctx: ToolContext, params: std.json.Value) ToolError!ToolRes
     // Restore procedures (skip name if annotation overrides it)
     if (getArray(root, "procedures")) |procs_arr| {
         for (procs_arr.array.items) |pv| {
-            const proc_entry: u64 = @intCast(getInt(pv, "entry") orelse continue);
-            const proc_size: u64 = @intCast(getInt(pv, "size") orelse 0);
-            const proc_name = if (ann_name_addrs.get(proc_entry)) |ann_name| ann_name else getString(pv, "name");
+            const proc_entry: u64 = getU64(pv, "entry") orelse continue;
+            const proc_size: u64 = getU64(pv, "size") orelse 0;
+            const proc_name: ?[]const u8 = if (ann_name_addrs.get(proc_entry)) |ann_name|
+                ann_name
+            else if (getString(pv, "name")) |n|
+                keep.dupe(u8, n) catch return ToolError.OutOfMemory
+            else
+                null;
             const proc = types.Procedure{
                 .entry = proc_entry,
                 .size = proc_size,
@@ -7426,9 +7677,9 @@ fn handleLoadProject(ctx: ToolContext, params: std.json.Value) ToolError!ToolRes
     // Restore strings
     if (getArray(root, "strings")) |strs_arr| {
         for (strs_arr.array.items) |sv| {
-            const str_addr: u64 = @intCast(getInt(sv, "address") orelse continue);
-            const str_val = getString(sv, "value") orelse continue;
-            const str_len: u32 = @intCast(getInt(sv, "length") orelse @as(i64, @intCast(str_val.len)));
+            const str_addr: u64 = getU64(sv, "address") orelse continue;
+            const str_val = keep.dupe(u8, getString(sv, "value") orelse continue) catch return ToolError.OutOfMemory;
+            const str_len: u32 = std.math.cast(u32, getU64(sv, "length") orelse str_val.len) orelse std.math.cast(u32, str_val.len) orelse std.math.maxInt(u32);
             const s = types.String{
                 .address = str_addr,
                 .value = str_val,
@@ -7442,10 +7693,10 @@ fn handleLoadProject(ctx: ToolContext, params: std.json.Value) ToolError!ToolRes
     // Restore imports (apply synthetic address fixup for address=0 entries)
     if (getArray(root, "imports")) |imps_arr| {
         for (imps_arr.array.items, 0..) |iv, imp_idx| {
-            var imp_addr: u64 = @intCast(getInt(iv, "address") orelse continue);
-            const imp_name = getString(iv, "name") orelse continue;
-            const imp_lib = getString(iv, "library");
-            const imp_ordinal = if (getInt(iv, "ordinal")) |n| @as(?u32, @intCast(@as(u64, @bitCast(n)))) else null;
+            var imp_addr: u64 = if (getInt(iv, "address")) |a| @bitCast(a) else continue;
+            const imp_name = keep.dupe(u8, getString(iv, "name") orelse continue) catch return ToolError.OutOfMemory;
+            const imp_lib: ?[]const u8 = if (getString(iv, "library")) |l| (keep.dupe(u8, l) catch return ToolError.OutOfMemory) else null;
+            const imp_ordinal: ?u32 = if (getInt(iv, "ordinal")) |n| std.math.cast(u32, n) else null;
             // Same fixup as handleLoadBinary: prevent HashMap key collisions for address=0 imports
             if (imp_addr == 0) imp_addr = 0xFFFF000000000000 + imp_idx;
             const imp = types.Import{
@@ -7462,8 +7713,8 @@ fn handleLoadProject(ctx: ToolContext, params: std.json.Value) ToolError!ToolRes
     // Restore annotations
     if (getArray(root, "annotations")) |anns_arr| {
         for (anns_arr.array.items) |av| {
-            const ann_addr: u64 = @intCast(getInt(av, "address") orelse continue);
-            const ann_val = getString(av, "value") orelse continue;
+            const ann_addr: u64 = getU64(av, "address") orelse continue;
+            const ann_val = keep.dupe(u8, getString(av, "value") orelse continue) catch return ToolError.OutOfMemory;
             const kind_str = getString(av, "kind") orelse "comment";
             const kind: types.AnnotationKind = if (eql(kind_str, "name"))
                 .name
@@ -7498,14 +7749,17 @@ fn handleLoadProject(ctx: ToolContext, params: std.json.Value) ToolError!ToolRes
                 const xref_type: types.XrefType = if (std.mem.eql(u8, xk_str, "call")) .call else if (std.mem.eql(u8, xk_str, "jump")) .jump else if (std.mem.eql(u8, xk_str, "data_read")) .data_read else if (std.mem.eql(u8, xk_str, "data_write")) .data_write else if (std.mem.eql(u8, xk_str, "string_ref")) .string_ref else .call;
                 const from: u64 = @bitCast(xf);
                 const to: u64 = @bitCast(xt);
-                entry.db.xrefs.addXref(from, to, xref_type) catch {};
+                entry.db.xrefs.addXref(from, to, xref_type) catch return ToolError.OutOfMemory;
             }
             // Build sorted array for O(log N) range queries
-            entry.db.xrefs.finalize();
+            entry.db.xrefs.finalizeChecked() catch return ToolError.OutOfMemory;
         }
     }
 
+    entry.doc.mapped_only = getBool(root, "mapped_only") orelse false;
+    entry.doc.runtime_matches = if (entry.doc.mapped_only) 0 else strings_mod.runtimeMatches(&entry.doc);
     ctx.store.put(entry) catch return ToolError.OutOfMemory;
+    published = true;
     // v7.16 W5: restoring a project adds a doc (+ its phora://doc/{id} resource).
     ctx.queueNotification("notifications/tools/list_changed");
     ctx.queueNotification("notifications/resources/list_changed");
@@ -7513,11 +7767,11 @@ fn handleLoadProject(ctx: ToolContext, params: std.json.Value) ToolError!ToolRes
     const elapsed = timestampMs(ctx.io) - start;
     const warn_str: []const u8 = if (reload_warning) |w| w else "";
     const result_str = if (reload_warning != null)
-        std.fmt.allocPrint(ctx.allocator, "{{\"doc_id\":{d},\"procedures\":{d},\"strings\":{d},\"imports\":{d},\"segments\":{d},\"warning\":\"{s}\"}}", .{
+        ctx.allocator.print("{{\"doc_id\":{d},\"procedures\":{d},\"strings\":{d},\"imports\":{d},\"segments\":{d},\"warning\":\"{s}\"}}", .{
             doc_id, entry.doc.procedures.items.len, entry.doc.strings.items.len, entry.doc.imports.items.len, entry.doc.segments.len, warn_str,
         }) catch return ToolError.OutOfMemory
     else
-        std.fmt.allocPrint(ctx.allocator, "{{\"doc_id\":{d},\"procedures\":{d},\"strings\":{d},\"imports\":{d},\"segments\":{d}}}", .{
+        ctx.allocator.print("{{\"doc_id\":{d},\"procedures\":{d},\"strings\":{d},\"imports\":{d},\"segments\":{d}}}", .{
             doc_id, entry.doc.procedures.items.len, entry.doc.strings.items.len, entry.doc.imports.items.len, entry.doc.segments.len,
         }) catch return ToolError.OutOfMemory;
     const resp = json.successResponse(ctx.allocator, path, result_str, elapsed) catch return ToolError.OutOfMemory;
@@ -7635,7 +7889,7 @@ fn handleExport(ctx: ToolContext, params: std.json.Value) ToolError!ToolResult {
 
     const result_json = buf.toOwnedSlice() catch return ToolError.OutOfMemory;
     const elapsed = timestampMs(ctx.io) - start;
-    const result_wrapped = std.fmt.allocPrint(ctx.allocator, "{{\"data\":{s}}}", .{result_json}) catch return ToolError.OutOfMemory;
+    const result_wrapped = ctx.allocator.print("{{\"data\":{s}}}", .{result_json}) catch return ToolError.OutOfMemory;
     const resp = json.successResponse(ctx.allocator, "export", result_wrapped, elapsed) catch return ToolError.OutOfMemory;
     return .{ .json_response = resp, .meta_max_chars = 500_000 };
 }
@@ -7756,13 +8010,13 @@ pub fn groupContiguousStrings(
 
 fn handleGetStrings(ctx: ToolContext, params: std.json.Value) ToolError!ToolResult {
     const pattern = getString(params, "pattern");
-    const max_results: u32 = if (getInt(params, "max_results")) |m| @intCast(@max(m, 0)) else 500;
+    const max_results: u32 = if (getInt(params, "max_results")) |m| clampArg(u32, m, 0) else 500;
     const offset_raw: i64 = getInt(params, "offset") orelse 0;
     if (offset_raw < 0) {
         const resp = json.errorResponse(ctx.allocator, "get_strings", "offset must be non-negative", 0) catch return ToolError.OutOfMemory;
         return .{ .json_response = resp, .is_error = true };
     }
-    const offset: u32 = @intCast(offset_raw);
+    const offset: u32 = std.math.cast(u32, offset_raw) orelse std.math.maxInt(u32);
     const case_insensitive = getBool(params, "case_insensitive") orelse false;
     const include_xrefs = getBool(params, "include_xrefs") orelse false;
     const scan_mode = getBool(params, "scan") orelse false;
@@ -7826,11 +8080,11 @@ fn handleGetStrings(ctx: ToolContext, params: std.json.Value) ToolError!ToolResu
         docs_to_search.append(.{ .entry = entry, .doc_id = doc_id, .eff_db = eff.db, .eff_delta = eff.delta }) catch {};
     } else {
         // All loaded docs
-        var doc_it = ctx.store.documents.iterator();
-        while (doc_it.next()) |doc_entry| {
-            const de = doc_entry.value_ptr.*;
+        const docs = try ctx.store.snapshot(ctx.allocator);
+        defer ctx.allocator.free(docs);
+        for (docs) |de| {
             const eff = resolveEffectiveDb(de);
-            docs_to_search.append(.{ .entry = de, .doc_id = doc_entry.key_ptr.*, .eff_db = eff.db, .eff_delta = eff.delta }) catch {};
+            docs_to_search.append(.{ .entry = de, .doc_id = de.doc.id, .eff_db = eff.db, .eff_delta = eff.delta }) catch {};
         }
     }
 
@@ -7886,7 +8140,7 @@ fn handleGetStrings(ctx: ToolContext, params: std.json.Value) ToolError!ToolResu
                 if (is_cross_doc) {
                     rw.print(",\"doc_id\":{d}", .{di.doc_id}) catch {};
                     rw.writeAll(",\"doc_name\":") catch {};
-                    json.writeJsonString(rw, std.fs.path.basename(di.entry.doc.path)) catch {};
+                    json.writeJsonString(rw, std.Io.Dir.path.basename(di.entry.doc.path)) catch {};
                 }
                 rw.writeAll(",\"strings\":[") catch {};
                 for (blk.strings, 0..) |se, i| {
@@ -8016,7 +8270,7 @@ fn handleGetStrings(ctx: ToolContext, params: std.json.Value) ToolError!ToolResu
             if (is_cross_doc) {
                 w.print(",\"doc_id\":{d}", .{di.doc_id}) catch {};
                 w.writeAll(",\"doc_name\":") catch {};
-                json.writeJsonString(w, std.fs.path.basename(di.entry.doc.path)) catch {};
+                json.writeJsonString(w, std.Io.Dir.path.basename(di.entry.doc.path)) catch {};
             }
 
             // Include xrefs to this string (conditional on include_xrefs flag).
@@ -8149,7 +8403,7 @@ fn handleGetStrings(ctx: ToolContext, params: std.json.Value) ToolError!ToolResu
                         if (is_cross_doc) {
                             bw.print(",\"doc_id\":{d}", .{di.doc_id}) catch {};
                             bw.writeAll(",\"doc_name\":") catch {};
-                            json.writeJsonString(bw, std.fs.path.basename(di.entry.doc.path)) catch {};
+                            json.writeJsonString(bw, std.Io.Dir.path.basename(di.entry.doc.path)) catch {};
                         }
 
                         bw.writeAll(",\"xrefs\":[]}") catch {};
@@ -8186,47 +8440,6 @@ fn handleGetStrings(ctx: ToolContext, params: std.json.Value) ToolError!ToolResu
     return .{ .json_response = final_resp };
 }
 
-/// Count xrefs to an import by finding calls to any address that resolves to the import name
-/// or to the import's stub address in __auth_stubs/__stubs.
-/// Import addresses are synthetic (0xFFFF...) so direct xref lookup fails.
-/// The stub_addr parameter (if non-zero) is the actual address in the stub section
-/// that code calls to reach this import.
-fn countImportXrefs(db: *const Database, import_name: []const u8, stub_addr: u64) usize {
-    var count: usize = 0;
-
-    // Check xrefs to the stub address (this is how stripped binaries call imports)
-    if (stub_addr != 0) {
-        const refs = db.xrefs.getRefsTo(stub_addr);
-        for (refs) |xref| {
-            if (xref.xref_type == .call) count += 1;
-        }
-    }
-
-    // Check xrefs to any symbol with this name
-    var sym_it = db.symbols.iterator();
-    while (sym_it.next()) |entry| {
-        if (std.mem.eql(u8, entry.value_ptr.*, import_name)) {
-            const refs = db.xrefs.getRefsTo(entry.key_ptr.*);
-            for (refs) |xref| {
-                if (xref.xref_type == .call) count += 1;
-            }
-        }
-    }
-    // Also check procedure names matching import
-    var proc_it = db.procedures.iterator();
-    while (proc_it.next()) |entry| {
-        if (entry.value_ptr.name) |name| {
-            if (std.mem.eql(u8, name, import_name)) {
-                const refs = db.xrefs.getRefsTo(entry.key_ptr.*);
-                for (refs) |xref| {
-                    if (xref.xref_type == .call) count += 1;
-                }
-            }
-        }
-    }
-    return count;
-}
-
 fn countCallXrefsToAddress(db: *const Database, address: u64) usize {
     var count: usize = 0;
     const refs = db.xrefs.getRefsTo(address);
@@ -8261,41 +8474,29 @@ fn buildImportXrefCounter(allocator: Allocator, db: *const Database, imports: []
     };
     errdefer counter.deinit();
 
-    var wanted_names = std.StringHashMap(void).init(allocator);
-    defer wanted_names.deinit();
-    var wanted_stubs = std.AutoHashMap(u64, void).init(allocator);
-    defer wanted_stubs.deinit();
-
+    if (imports.len == 0) return counter;
+    try counter.name_counts.ensureTotalCapacity(@intCast(imports.len));
     for (imports) |imp| {
-        try wanted_names.put(imp.name, {});
+        try counter.name_counts.put(imp.name, 0);
         if (imp.stub_address) |stub_addr| {
-            if (stub_addr != 0) try wanted_stubs.put(stub_addr, {});
+            if (stub_addr == 0) continue;
+            const slot = try counter.stub_counts.getOrPut(stub_addr);
+            if (!slot.found_existing) slot.value_ptr.* = countCallXrefsToAddress(db, stub_addr);
         }
     }
-
-    var stub_it = wanted_stubs.keyIterator();
-    while (stub_it.next()) |stub_addr| {
-        try counter.stub_counts.put(stub_addr.*, countCallXrefsToAddress(db, stub_addr.*));
-    }
-
+    // Preserve the distinct stub, symbol and procedure contributions while
+    // scanning the two name tables just once for the entire import set.
     var sym_it = db.symbols.iterator();
     while (sym_it.next()) |entry| {
-        const name = entry.value_ptr.*;
-        if (!wanted_names.contains(name)) continue;
-        const gop = try counter.name_counts.getOrPut(name);
-        if (!gop.found_existing) gop.value_ptr.* = 0;
-        gop.value_ptr.* += countCallXrefsToAddress(db, entry.key_ptr.*);
+        const count = counter.name_counts.getPtr(entry.value_ptr.*) orelse continue;
+        count.* += countCallXrefsToAddress(db, entry.key_ptr.*);
     }
-
     var proc_it = db.procedures.iterator();
     while (proc_it.next()) |entry| {
         const name = entry.value_ptr.name orelse continue;
-        if (!wanted_names.contains(name)) continue;
-        const gop = try counter.name_counts.getOrPut(name);
-        if (!gop.found_existing) gop.value_ptr.* = 0;
-        gop.value_ptr.* += countCallXrefsToAddress(db, entry.key_ptr.*);
+        const count = counter.name_counts.getPtr(name) orelse continue;
+        count.* += countCallXrefsToAddress(db, entry.key_ptr.*);
     }
-
     return counter;
 }
 
@@ -8304,7 +8505,7 @@ fn handleGetImports(ctx: ToolContext, params: std.json.Value) ToolError!ToolResu
     const include_xrefs = getBool(params, "include_xrefs") orelse false;
     const group_by = getString(params, "group_by");
     const case_insensitive = getBool(params, "case_insensitive") orelse false;
-    const max_results: usize = if (getInt(params, "max_results")) |m| @intCast(@max(m, 0)) else 500;
+    const max_results: usize = if (getInt(params, "max_results")) |m| clampArg(usize, m, 0) else 500;
     const offset_raw: i64 = getInt(params, "offset") orelse 0;
     if (offset_raw < 0) {
         const resp = json.errorResponse(ctx.allocator, "get_imports", "offset must be non-negative", 0) catch return ToolError.OutOfMemory;
@@ -8340,11 +8541,11 @@ fn handleGetImports(ctx: ToolContext, params: std.json.Value) ToolError!ToolResu
         const eff = resolveEffectiveDb(entry);
         docs_to_search.append(.{ .entry = entry, .doc_id = doc_id, .eff_db = eff.db, .eff_delta = eff.delta }) catch {};
     } else {
-        var doc_it = ctx.store.documents.iterator();
-        while (doc_it.next()) |doc_entry| {
-            const de = doc_entry.value_ptr.*;
+        const docs = try ctx.store.snapshot(ctx.allocator);
+        defer ctx.allocator.free(docs);
+        for (docs) |de| {
             const eff = resolveEffectiveDb(de);
-            docs_to_search.append(.{ .entry = de, .doc_id = doc_entry.key_ptr.*, .eff_db = eff.db, .eff_delta = eff.delta }) catch {};
+            docs_to_search.append(.{ .entry = de, .doc_id = de.doc.id, .eff_db = eff.db, .eff_delta = eff.delta }) catch {};
         }
     }
 
@@ -8411,7 +8612,7 @@ fn handleGetImports(ctx: ToolContext, params: std.json.Value) ToolError!ToolResu
                     .rebased_address = applyRebaseDelta(imp.address, di.eff_delta),
                     .xref_count = xref_count,
                     .doc_id = di.doc_id,
-                    .doc_name = std.fs.path.basename(di.entry.doc.path),
+                    .doc_name = std.Io.Dir.path.basename(di.entry.doc.path),
                 }) catch continue;
                 returned_count += 1;
             }
@@ -8511,7 +8712,7 @@ fn handleGetImports(ctx: ToolContext, params: std.json.Value) ToolError!ToolResu
             if (is_cross_doc) {
                 w.print(",\"doc_id\":{d}", .{di.doc_id}) catch {};
                 w.writeAll(",\"doc_name\":") catch {};
-                json.writeJsonString(w, std.fs.path.basename(di.entry.doc.path)) catch {};
+                json.writeJsonString(w, std.Io.Dir.path.basename(di.entry.doc.path)) catch {};
             }
             if (include_xrefs) {
                 const xc = if (maybe_counter) |*counter| counter.count(imp) else 0;
@@ -8552,7 +8753,7 @@ fn handleGetImports(ctx: ToolContext, params: std.json.Value) ToolError!ToolResu
 fn handleGetExports(ctx: ToolContext, params: std.json.Value) ToolError!ToolResult {
     var pattern = getString(params, "pattern");
     const case_insensitive = getBool(params, "case_insensitive") orelse false;
-    const max_results: usize = if (getInt(params, "max_results")) |m| @intCast(@max(m, 0)) else 500;
+    const max_results: usize = if (getInt(params, "max_results")) |m| clampArg(usize, m, 0) else 500;
 
     // Determine whether to search a single doc or all docs
     const maybe_doc_id = resolveDocId(ctx, params);
@@ -8582,11 +8783,11 @@ fn handleGetExports(ctx: ToolContext, params: std.json.Value) ToolError!ToolResu
         const eff = resolveEffectiveDb(entry);
         docs_to_search.append(.{ .entry = entry, .doc_id = doc_id, .eff_db = eff.db, .eff_delta = eff.delta }) catch {};
     } else {
-        var doc_it = ctx.store.documents.iterator();
-        while (doc_it.next()) |doc_entry| {
-            const de = doc_entry.value_ptr.*;
+        const docs = try ctx.store.snapshot(ctx.allocator);
+        defer ctx.allocator.free(docs);
+        for (docs) |de| {
             const eff = resolveEffectiveDb(de);
-            docs_to_search.append(.{ .entry = de, .doc_id = doc_entry.key_ptr.*, .eff_db = eff.db, .eff_delta = eff.delta }) catch {};
+            docs_to_search.append(.{ .entry = de, .doc_id = de.doc.id, .eff_db = eff.db, .eff_delta = eff.delta }) catch {};
         }
     }
 
@@ -8630,7 +8831,7 @@ fn handleGetExports(ctx: ToolContext, params: std.json.Value) ToolError!ToolResu
             if (is_cross_doc) {
                 ew.print(",\"doc_id\":{d}", .{di.doc_id}) catch {};
                 ew.writeAll(",\"doc_name\":") catch {};
-                json.writeJsonString(ew, std.fs.path.basename(di.entry.doc.path)) catch {};
+                json.writeJsonString(ew, std.Io.Dir.path.basename(di.entry.doc.path)) catch {};
             }
             ew.writeByte('}') catch {};
 
@@ -9186,12 +9387,13 @@ fn handleGetEmbeddedResources(ctx: ToolContext, params: std.json.Value) ToolErro
         detected_runtimes.deinit();
     }
 
-    for (strings_mod.ADAPTERS) |adapter| {
+    const runtime_matches = strings_mod.runtimeMatches(&eff.entry.doc);
+    for (strings_mod.ADAPTERS, 0..) |adapter, ai| {
         // Optional filter — skip adapters whose name doesn't match.
         if (filter_runtime) |fr| {
             if (!std.ascii.eqlIgnoreCase(fr, adapter.name)) continue;
         }
-        if (!adapter.detect(&eff.entry.doc)) continue;
+        if (runtime_matches & (@as(u16, 1) << @intCast(ai)) == 0) continue;
         const nt: ?[]u8 = if (adapter.next_target_template) |tpl|
             strings_mod.resolveNextTarget(ctx.allocator, tpl, eff.entry.doc.path)
         else
@@ -9363,7 +9565,7 @@ fn handleRebaseDocument(ctx: ToolContext, params: std.json.Value) ToolError!Tool
         while (it.next()) |entry| {
             if (!first) w.writeAll(", ") catch {};
             first = false;
-            w.print("{d}={s}", .{ entry.key_ptr.*, std.fs.path.basename(entry.value_ptr.*.doc.path) }) catch {};
+            w.print("{d}={s}", .{ entry.key_ptr.*, std.Io.Dir.path.basename(entry.value_ptr.*.doc.path) }) catch {};
         }
         ctx.store.mutex.unlock(ctx.io);
         const msg = buf.toOwnedSlice() catch "rebase_document requires a numeric doc_id";
@@ -9382,7 +9584,8 @@ fn handleRebaseDocument(ctx: ToolContext, params: std.json.Value) ToolError!Tool
     // This is more intuitive than entry_point — when a user says "rebase to 0x200000000",
     // they mean "put __TEXT at 0x200000000", not "put the entry point there".
     var old_base: u64 = 0;
-    for (parent_entry.doc.segments) |seg| {
+    const backing_doc = &resolveEffectiveDb(parent_entry).entry.doc;
+    for (backing_doc.segments) |seg| {
         if (seg.permissions.read or seg.permissions.execute) {
             if (seg.start > 0) {
                 old_base = seg.start;
@@ -9390,11 +9593,9 @@ fn handleRebaseDocument(ctx: ToolContext, params: std.json.Value) ToolError!Tool
             }
         }
     }
-    if (old_base == 0 and parent_entry.doc.entry_point != 0) {
-        old_base = parent_entry.doc.entry_point;
-    }
-
-    const delta: i128 = @as(i128, new_base) - @as(i128, old_base);
+    if (old_base == 0) old_base = backing_doc.entry_point;
+    const view_base = applyRebaseDelta(old_base, parent_entry.rebase_delta);
+    const delta: i128 = @as(i128, new_base) - @as(i128, view_base);
 
     // Flatten: if parent is itself a rebased view, use parent's parent + combined delta
     var effective_parent = parent_entry;
@@ -9411,13 +9612,15 @@ fn handleRebaseDocument(ctx: ToolContext, params: std.json.Value) ToolError!Tool
     // request arena.
     const store_alloc = ctx.store.allocator;
     const new_doc_id = ctx.store.nextId();
-    const new_entry = store_alloc.create(DocumentEntry) catch return ToolError.OutOfMemory;
-
     // Build modified path
     const abs_delta = if (effective_delta < 0) @as(u128, @bitCast(-effective_delta)) else @as(u128, @bitCast(effective_delta));
     const sign_char: u8 = if (effective_delta < 0) '-' else '+';
-    const new_path = std.fmt.allocPrint(store_alloc, "{s} [rebased {c}0x{x}]", .{ parent_entry.doc.path, sign_char, abs_delta }) catch return ToolError.OutOfMemory;
+    const new_path = store_alloc.print("{s} [rebased {c}0x{x}]", .{ parent_entry.doc.path, sign_char, abs_delta }) catch return ToolError.OutOfMemory;
 
+    const new_entry = store_alloc.create(DocumentEntry) catch {
+        store_alloc.free(new_path);
+        return ToolError.OutOfMemory;
+    };
     new_entry.* = .{
         .doc = types.Document.init(store_alloc, new_doc_id, new_path, &.{}),
         .db = Database.init(store_alloc, ctx.io),
@@ -9431,16 +9634,20 @@ fn handleRebaseDocument(ctx: ToolContext, params: std.json.Value) ToolError!Tool
     };
     // Copy format/arch from parent
     new_entry.doc.format = parent_entry.doc.format;
+    new_entry.doc.mapped_only = parent_entry.doc.mapped_only;
     new_entry.doc.arch = parent_entry.doc.arch;
-    new_entry.doc.entry_point = applyRebaseDelta(parent_entry.doc.entry_point, delta);
+    new_entry.doc.entry_point = applyRebaseDelta(backing_doc.entry_point, effective_delta);
 
-    ctx.store.put(new_entry) catch return ToolError.OutOfMemory;
+    ctx.store.put(new_entry) catch {
+        teardownDocumentEntry(store_alloc, new_entry);
+        return ToolError.OutOfMemory;
+    };
     // v7.16 W5: a rebased view is a new doc id (+ its phora://doc/{id} resource).
     ctx.queueNotification("notifications/tools/list_changed");
     ctx.queueNotification("notifications/resources/list_changed");
 
     const elapsed = timestampMs(ctx.io) - start;
-    const result_str = std.fmt.allocPrint(ctx.allocator, "{{\"doc_id\":{d},\"parent_doc_id\":{d},\"old_base\":\"0x{x}\",\"new_base\":\"0x{x}\",\"delta\":{d}}}", .{ new_doc_id, doc_id, old_base, new_base, effective_delta }) catch return ToolError.OutOfMemory;
+    const result_str = ctx.allocator.print("{{\"doc_id\":{d},\"parent_doc_id\":{d},\"old_base\":\"0x{x}\",\"new_base\":\"0x{x}\",\"delta\":{d}}}", .{ new_doc_id, doc_id, view_base, new_base, effective_delta }) catch return ToolError.OutOfMemory;
     const resp = json.successResponse(ctx.allocator, "rebase_document", result_str, elapsed) catch return ToolError.OutOfMemory;
     return .{ .json_response = resp };
 }
@@ -9484,7 +9691,7 @@ fn handleMarkDataType(ctx: ToolContext, params: std.json.Value) ToolError!ToolRe
     // Validate address against effective (parent) segments, with rebase delta.
     const check_addr = if (eff.delta != 0) removeRebaseDelta(address, eff.delta) else address;
     if (!isAddressInMutableSegments(check_addr, eff.entry.doc.segments)) {
-        const err_msg = std.fmt.allocPrint(ctx.allocator, "address 0x{x} is outside all known segments; use get_segments to see valid ranges", .{address}) catch "address outside segments";
+        const err_msg = ctx.allocator.print("address 0x{x} is outside all known segments; use get_segments to see valid ranges", .{address}) catch "address outside segments";
         const resp = json.errorResponse(ctx.allocator, "mark_data_type", err_msg, 0) catch return ToolError.OutOfMemory;
         return .{ .json_response = resp, .is_error = true };
     }
@@ -9494,15 +9701,15 @@ fn handleMarkDataType(ctx: ToolContext, params: std.json.Value) ToolError!ToolRe
 
     // Format annotation value: "int32" or "byte_array:64"
     const value = if (length > 1)
-        std.fmt.allocPrint(ctx.allocator, "{s}:{d}", .{ data_type_str, length }) catch return ToolError.OutOfMemory
+        try entry.keep().print("{s}:{d}", .{ data_type_str, length })
     else
-        data_type_str;
+        try entry.keep().dupe(u8, data_type_str);
 
     entry.db.addAnnotation(.{
         .address = address,
         .kind = .type_override,
         .value = value,
-        .session_id = ctx.session_id,
+        .session_id = try entry.keep().dupe(u8, ctx.session_id),
         .timestamp = runtime.awakeMillis(ctx.io),
     }) catch {
         const resp = json.errorResponse(ctx.allocator, "mark_data_type", "failed to add annotation", 0) catch return ToolError.OutOfMemory;
@@ -9510,7 +9717,7 @@ fn handleMarkDataType(ctx: ToolContext, params: std.json.Value) ToolError!ToolRe
     };
 
     const elapsed = timestampMs(ctx.io) - start;
-    const result_str = std.fmt.allocPrint(ctx.allocator, "{{\"success\":true,\"address\":\"0x{x}\",\"data_type\":\"{s}\",\"length\":{d}}}", .{ address, data_type_str, length }) catch return ToolError.OutOfMemory;
+    const result_str = ctx.allocator.print("{{\"success\":true,\"address\":\"0x{x}\",\"data_type\":\"{s}\",\"length\":{d}}}", .{ address, data_type_str, length }) catch return ToolError.OutOfMemory;
     const resp = json.successResponse(ctx.allocator, "mark_data_type", result_str, elapsed) catch return ToolError.OutOfMemory;
     return .{ .json_response = resp };
 }
@@ -9533,7 +9740,7 @@ fn tryDemangleSwift(allocator: Allocator, name: []const u8) ?[]const u8 {
     while (pi < 3 and s.len > 0 and s[0] >= '0' and s[0] <= '9') {
         var n: usize = 0;
         while (s.len > 0 and s[0] >= '0' and s[0] <= '9') {
-            n = n * 10 + (s[0] - '0');
+            n = decimalStep(n, s[0]);
             s = s[1..];
         }
         if (n == 0 or n > s.len) break;
@@ -9587,15 +9794,15 @@ fn parseItaniumType(allocator: Allocator, input: []const u8, pos: *usize) ?[]con
         'y' => "unsigned long long",
         'P' => blk: {
             const inner = parseItaniumType(allocator, input, pos) orelse break :blk null;
-            break :blk std.fmt.allocPrint(allocator, "{s}*", .{inner}) catch null;
+            break :blk allocator.print("{s}*", .{inner}) catch null;
         },
         'R' => blk: {
             const inner = parseItaniumType(allocator, input, pos) orelse break :blk null;
-            break :blk std.fmt.allocPrint(allocator, "{s}&", .{inner}) catch null;
+            break :blk allocator.print("{s}&", .{inner}) catch null;
         },
         'K' => blk: {
             const inner = parseItaniumType(allocator, input, pos) orelse break :blk null;
-            break :blk std.fmt.allocPrint(allocator, "const {s}", .{inner}) catch null;
+            break :blk allocator.print("const {s}", .{inner}) catch null;
         },
         'N' => blk: {
             // Nested name: parse components until E
@@ -9609,10 +9816,10 @@ fn parseItaniumType(allocator: Allocator, input: []const u8, pos: *usize) ?[]con
                     if (buf.items.len > 0 and !std.mem.endsWith(u8, buf.items, "::")) buf.appendSlice("::") catch {};
                     var len: usize = 0;
                     while (pos.* < input.len and input[pos.*] >= '0' and input[pos.*] <= '9') {
-                        len = len * 10 + (input[pos.*] - '0');
+                        len = decimalStep(len, input[pos.*]);
                         pos.* += 1;
                     }
-                    if (pos.* + len <= input.len) {
+                    if (len <= input.len - pos.*) {
                         buf.appendSlice(input[pos.* .. pos.* + len]) catch {};
                         pos.* += len;
                     } else break;
@@ -9654,10 +9861,10 @@ fn parseItaniumType(allocator: Allocator, input: []const u8, pos: *usize) ?[]con
             pos.* -= 1; // back up to re-read digit
             var len: usize = 0;
             while (pos.* < input.len and input[pos.*] >= '0' and input[pos.*] <= '9') {
-                len = len * 10 + (input[pos.*] - '0');
+                len = decimalStep(len, input[pos.*]);
                 pos.* += 1;
             }
-            if (pos.* + len <= input.len) {
+            if (len <= input.len - pos.*) {
                 const n = input[pos.* .. pos.* + len];
                 pos.* += len;
                 break :blk allocator.dupe(u8, n) catch null;
@@ -9673,13 +9880,13 @@ fn parseItaniumType(allocator: Allocator, input: []const u8, pos: *usize) ?[]con
                     if (pos.* < input.len and input[pos.*] >= '0' and input[pos.*] <= '9') {
                         var len: usize = 0;
                         while (pos.* < input.len and input[pos.*] >= '0' and input[pos.*] <= '9') {
-                            len = len * 10 + (input[pos.*] - '0');
+                            len = decimalStep(len, input[pos.*]);
                             pos.* += 1;
                         }
-                        if (pos.* + len <= input.len) {
+                        if (len <= input.len - pos.*) {
                             const name = input[pos.* .. pos.* + len];
                             pos.* += len;
-                            break :blk_s std.fmt.allocPrint(allocator, "std::{s}", .{name}) catch null;
+                            break :blk_s allocator.print("std::{s}", .{name}) catch null;
                         }
                     }
                     break :blk_s allocator.dupe(u8, "std") catch null;
@@ -9719,14 +9926,14 @@ fn parseRustV0Ident(input: []const u8, pos: *usize, buf: *std.array_list.Managed
     var len: usize = 0;
     var has_digit = false;
     while (pos.* < input.len and input[pos.*] >= '0' and input[pos.*] <= '9') {
-        len = len * 10 + @as(usize, input[pos.*] - '0');
+        len = decimalStep(len, input[pos.*]);
         pos.* += 1;
         has_digit = true;
     }
     if (!has_digit) return false;
     // Skip the '_' separator between length and name (if present and length > 0)
     if (pos.* < input.len and input[pos.*] == '_') pos.* += 1;
-    if (len == 0 or pos.* + len > input.len) return false;
+    if (len == 0 or len > input.len - pos.*) return false;
     buf.appendSlice(input[pos.* .. pos.* + len]) catch {};
     pos.* += len;
     return true;
@@ -9907,7 +10114,7 @@ fn tryDemangleRust(allocator: Allocator, name: []const u8) ?[]const u8 {
     };
     var has_rust_token = false;
     for (rust_tokens) |tok| {
-        if (std.mem.indexOf(u8, s, tok) != null) {
+        if (std.mem.find(u8, s, tok) != null) {
             has_rust_token = true;
             break;
         }
@@ -9941,7 +10148,7 @@ fn tryDemangleRust(allocator: Allocator, name: []const u8) ?[]const u8 {
         var comp_len: usize = 0;
         var has_digit = false;
         while (s.len > 0 and s[0] >= '0' and s[0] <= '9') {
-            comp_len = comp_len * 10 + @as(usize, s[0] - '0');
+            comp_len = decimalStep(comp_len, s[0]);
             s = s[1..];
             has_digit = true;
         }
@@ -9986,14 +10193,14 @@ fn tryDemangleRust(allocator: Allocator, name: []const u8) ?[]const u8 {
                     while (i < component.len and component[i] >= '0' and component[i] <= '9') {
                         var sub_len: usize = 0;
                         while (i < component.len and component[i] >= '0' and component[i] <= '9') {
-                            sub_len = sub_len * 10 + @as(usize, component[i] - '0');
+                            sub_len = decimalStep(sub_len, component[i]);
                             i += 1;
                         }
                         if (sub_len == 0) break;
                         // If sub-component extends past the component boundary,
                         // check if it's a truncated hash (length prefix 17, next char 'h').
                         // The hash spills past the mega-component into the outer string.
-                        if (i + sub_len > component.len) {
+                        if (sub_len > component.len - i) {
                             if (sub_len == 17 and i < component.len and component[i] == 'h') {
                                 // Truncated hash suffix — skip remaining chars
                                 i = component.len;
@@ -10103,7 +10310,7 @@ fn tryDemangleCpp(allocator: Allocator, name: []const u8) ?[]const u8 {
         name_buf.appendSlice("(internal) ") catch return null;
         var len_v: usize = 0;
         while (s.len > 0 and s[0] >= '0' and s[0] <= '9') {
-            len_v = len_v * 10 + @as(usize, s[0] - '0');
+            len_v = decimalStep(len_v, s[0]);
             s = s[1..];
         }
         if (len_v == 0 or len_v > s.len) return null;
@@ -10136,7 +10343,7 @@ fn tryDemangleCpp(allocator: Allocator, name: []const u8) ?[]const u8 {
                 }
                 var comp_len: usize = 0;
                 while (s.len > 0 and s[0] >= '0' and s[0] <= '9') {
-                    comp_len = comp_len * 10 + @as(usize, s[0] - '0');
+                    comp_len = decimalStep(comp_len, s[0]);
                     s = s[1..];
                 }
                 if (comp_len == 0 or comp_len > s.len) break;
@@ -10149,7 +10356,7 @@ fn tryDemangleCpp(allocator: Allocator, name: []const u8) ?[]const u8 {
         } else {
             var len_v: usize = 0;
             while (s.len > 0 and s[0] >= '0' and s[0] <= '9') {
-                len_v = len_v * 10 + @as(usize, s[0] - '0');
+                len_v = decimalStep(len_v, s[0]);
                 s = s[1..];
             }
             if (len_v > 0 and len_v <= s.len) {
@@ -10175,11 +10382,11 @@ fn tryDemangleCpp(allocator: Allocator, name: []const u8) ?[]const u8 {
         }
         // The remainder is a mangled name without the leading _Z (it's the
         // body that follows). Synthesize "_Z" + remainder and recurse.
-        const synth = std.fmt.allocPrint(allocator, "_Z{s}", .{s}) catch return null;
+        const synth = allocator.print("_Z{s}", .{s}) catch return null;
         defer allocator.free(synth);
         const inner = tryDemangleCpp(allocator, synth) orelse return null;
         defer allocator.free(inner);
-        const out = std.fmt.allocPrint(allocator, "{s}{s}", .{ prefix, inner }) catch return null;
+        const out = allocator.print("{s}{s}", .{ prefix, inner }) catch return null;
         return out;
     }
 
@@ -10258,7 +10465,7 @@ fn tryDemangleCpp(allocator: Allocator, name: []const u8) ?[]const u8 {
                     }
                     var comp_len: usize = 0;
                     while (s.len > 0 and s[0] >= '0' and s[0] <= '9') {
-                        comp_len = comp_len * 10 + @as(usize, s[0] - '0');
+                        comp_len = decimalStep(comp_len, s[0]);
                         s = s[1..];
                     }
                     if (comp_len == 0 or comp_len > s.len) break;
@@ -10273,7 +10480,7 @@ fn tryDemangleCpp(allocator: Allocator, name: []const u8) ?[]const u8 {
                 s = s[2..];
                 var comp_len: usize = 0;
                 while (s.len > 0 and s[0] >= '0' and s[0] <= '9') {
-                    comp_len = comp_len * 10 + @as(usize, s[0] - '0');
+                    comp_len = decimalStep(comp_len, s[0]);
                     s = s[1..];
                 }
                 if (comp_len > 0 and comp_len <= s.len) {
@@ -10282,7 +10489,7 @@ fn tryDemangleCpp(allocator: Allocator, name: []const u8) ?[]const u8 {
             } else {
                 var comp_len: usize = 0;
                 while (s.len > 0 and s[0] >= '0' and s[0] <= '9') {
-                    comp_len = comp_len * 10 + @as(usize, s[0] - '0');
+                    comp_len = decimalStep(comp_len, s[0]);
                     s = s[1..];
                 }
                 if (comp_len > 0 and comp_len <= s.len) {
@@ -10300,7 +10507,7 @@ fn tryDemangleCpp(allocator: Allocator, name: []const u8) ?[]const u8 {
         s = s[2..];
         var comp_len: usize = 0;
         while (s.len > 0 and s[0] >= '0' and s[0] <= '9') {
-            comp_len = comp_len * 10 + @as(usize, s[0] - '0');
+            comp_len = decimalStep(comp_len, s[0]);
             s = s[1..];
         }
         if (comp_len == 0 or comp_len > s.len) return null;
@@ -10430,7 +10637,7 @@ fn tryDemangleCpp(allocator: Allocator, name: []const u8) ?[]const u8 {
             // Parse length-prefixed component
             var comp_len: usize = 0;
             while (s.len > 0 and s[0] >= '0' and s[0] <= '9') {
-                comp_len = comp_len * 10 + @as(usize, s[0] - '0');
+                comp_len = decimalStep(comp_len, s[0]);
                 s = s[1..];
             }
             if (comp_len == 0 or comp_len > s.len) break;
@@ -10450,7 +10657,7 @@ fn tryDemangleCpp(allocator: Allocator, name: []const u8) ?[]const u8 {
         if (s.len == 0) return null;
         var comp_len: usize = 0;
         while (s.len > 0 and s[0] >= '0' and s[0] <= '9') {
-            comp_len = comp_len * 10 + @as(usize, s[0] - '0');
+            comp_len = decimalStep(comp_len, s[0]);
             s = s[1..];
         }
         if (comp_len == 0 or comp_len > s.len) return null;
@@ -10651,7 +10858,7 @@ fn handleReleaseDiff(ctx: ToolContext, params: std.json.Value) ToolError!ToolRes
     const include_bundle = releaseSourceEnabled(params, "bundle");
     const include_imports = releaseSourceEnabled(params, "imports");
     const changelog: ?[]const u8 = getString(params, "changelog");
-    const max_per_cluster: usize = if (getInt(params, "max_per_cluster")) |m| @intCast(@max(m, 1)) else 40;
+    const max_per_cluster: usize = if (getInt(params, "max_per_cluster")) |m| clampArg(usize, m, 1) else 40;
     const extraction_cap: usize = 1_000_000;
 
     eff_old.db.rw_lock.lockSharedUncancelable(eff_old.db.io);
@@ -10704,7 +10911,7 @@ fn handleReleaseDiff(ctx: ToolContext, params: std.json.Value) ToolError!ToolRes
                 const cr = capConfRank(cf);
                 if (cr > best_conf) best_conf = cr;
             }
-            const announced = if (cl) |c| (std.mem.indexOf(u8, c, value) != null) else false;
+            const announced = if (cl) |c| (std.mem.find(u8, c, value) != null) else false;
             recs.append(.{ .value = value, .cats = cats, .cat_count = n, .weight = weight, .best_conf = best_conf, .announced = announced }) catch {};
         }
     };
@@ -10779,9 +10986,9 @@ fn handleReleaseDiff(ctx: ToolContext, params: std.json.Value) ToolError!ToolRes
     var buf = std.Io.Writer.Allocating.init(alloc);
     const w = &buf.writer;
     w.print("{{\"old\":{{\"doc_id\":{d},\"name\":", .{old_id}) catch {};
-    json.writeJsonString(w, std.fs.path.basename(eff_old.entry.doc.path)) catch {};
+    json.writeJsonString(w, std.Io.Dir.path.basename(eff_old.entry.doc.path)) catch {};
     w.print("}},\"new\":{{\"doc_id\":{d},\"name\":", .{new_id}) catch {};
-    json.writeJsonString(w, std.fs.path.basename(eff_new.entry.doc.path)) catch {};
+    json.writeJsonString(w, std.Io.Dir.path.basename(eff_new.entry.doc.path)) catch {};
     w.writeAll("},\"lens\":\"new_only\"") catch {};
     w.print(",\"summary\":{{\"new_classified\":{d},\"announced\":{d},\"hidden\":{d},\"new_imports\":{d},\"changelog_provided\":{s},\"bundle_truncated\":{s}}}", .{
         new_recs.items.len,
@@ -10903,13 +11110,13 @@ fn handleCompare(ctx: ToolContext, params: std.json.Value) ToolError!ToolResult 
         if (!comparing_same) eff_b.db.rw_lock.unlockShared(eff_b.db.io);
     }
 
-    const max_results: u32 = if (getInt(params, "max_results")) |m| @intCast(@max(m, 1)) else 200;
+    const max_results: u32 = if (getInt(params, "max_results")) |m| clampArg(u32, m, 1) else 200;
     const diff_pattern = getString(params, "pattern");
     const include_changed = getBool(params, "include_changed") orelse true;
-    const max_changed: u32 = if (getInt(params, "max_changed")) |m| @intCast(@max(m, 1)) else 200;
+    const max_changed: u32 = if (getInt(params, "max_changed")) |m| clampArg(u32, m, 1) else 200;
     // v7.14.0 B4: cross-binary fuzzy similarity matching. ON by default.
     const include_similar = getBool(params, "include_similar") orelse true;
-    const max_similar: u32 = if (getInt(params, "max_similar")) |m| @intCast(@max(m, 1)) else 200;
+    const max_similar: u32 = if (getInt(params, "max_similar")) |m| clampArg(u32, m, 1) else 200;
 
     // Parse scope array, default to ["imports","strings","libraries"]
     var do_imports = false;
@@ -10932,8 +11139,8 @@ fn handleCompare(ctx: ToolContext, params: std.json.Value) ToolError!ToolResult 
         do_libraries = true;
     }
 
-    const name_a = std.fs.path.basename(entry_a.doc.path);
-    const name_b = std.fs.path.basename(entry_b.doc.path);
+    const name_a = std.Io.Dir.path.basename(entry_a.doc.path);
+    const name_b = std.Io.Dir.path.basename(entry_b.doc.path);
 
     var result_buf = std.Io.Writer.Allocating.init(ctx.allocator);
     const w = &result_buf.writer;
@@ -11858,7 +12065,7 @@ fn computeBodyFingerprint(eff: EffectiveDb, proc: types.Procedure) u64 {
 
 fn handleGetDependencyGraph(ctx: ToolContext, params: std.json.Value) ToolError!ToolResult {
     const start = timestampMs(ctx.io);
-    const max_results: usize = if (getInt(params, "max_results")) |m| @intCast(@max(m, 1)) else 20;
+    const max_results: usize = if (getInt(params, "max_results")) |m| clampArg(usize, m, 1) else 20;
     const pattern = getString(params, "pattern");
     const focus_doc_id: ?u64 = resolveDocId(ctx, params);
 
@@ -11870,30 +12077,19 @@ fn handleGetDependencyGraph(ctx: ToolContext, params: std.json.Value) ToolError!
     var result_buf = std.Io.Writer.Allocating.init(ctx.allocator);
     const w = &result_buf.writer;
 
-    // Phase 1: Collect all document IDs and names under store mutex
-    var doc_ids = std.array_list.Managed(u64).init(ctx.allocator);
-    var doc_names = std.array_list.Managed([]const u8).init(ctx.allocator);
-    {
-        ctx.store.mutex.lockUncancelable(ctx.io);
-        defer ctx.store.mutex.unlock(ctx.io);
-        var it = ctx.store.documents.iterator();
-        while (it.next()) |entry| {
-            doc_ids.append(entry.key_ptr.*) catch {};
-            doc_names.append(std.fs.path.basename(entry.value_ptr.*.doc.path)) catch {};
-        }
-    }
-
-    if (doc_ids.items.len == 0) {
+    const documents = try ctx.store.snapshot(ctx.allocator);
+    defer ctx.allocator.free(documents);
+    if (documents.len == 0) {
         const resp = json.errorResponse(ctx.allocator, "get_dependency_graph", "no documents loaded", 0) catch return ToolError.OutOfMemory;
         return .{ .json_response = resp, .is_error = true };
     }
 
     // Phase 2: Build global export index (normalized_name -> doc_id)
-    // First exporter wins — if multiple binaries export the same name, first encountered is used.
+    // For duplicate names the lowest document ID wins, regardless of worker order.
     var export_index = std.StringHashMap(u64).init(ctx.allocator);
 
-    for (doc_ids.items) |did| {
-        const entry = ctx.store.get(did) orelse continue;
+    for (documents) |entry| {
+        const did = entry.doc.id;
         const eff = resolveEffectiveDb(entry);
         eff.db.rw_lock.lockSharedUncancelable(eff.db.io);
         defer eff.db.rw_lock.unlockShared(eff.db.io);
@@ -11947,13 +12143,13 @@ fn handleGetDependencyGraph(ctx: ToolContext, params: std.json.Value) ToolError!
         relevant_docs.put(fid, {}) catch {};
     }
 
-    for (doc_ids.items) |did| {
+    for (documents) |entry| {
+        const did = entry.doc.id;
         // In focus mode, only process the focused document's imports
         if (focus_doc_id) |fid| {
             if (did != fid) continue;
         }
 
-        const entry = ctx.store.get(did) orelse continue;
         const eff = resolveEffectiveDb(entry);
         eff.db.rw_lock.lockSharedUncancelable(eff.db.io);
 
@@ -12047,12 +12243,13 @@ fn handleGetDependencyGraph(ctx: ToolContext, params: std.json.Value) ToolError!
     // In focus mode, only include relevant docs (focused + edge targets + unresolved)
     w.writeAll("{\"nodes\":[") catch {};
     var first_node = true;
-    for (doc_ids.items, doc_names.items) |did, dname| {
+    for (documents) |entry| {
+        const did = entry.doc.id;
+        const dname = std.Io.Dir.path.basename(entry.doc.path);
         if (focus_doc_id != null and !relevant_docs.contains(did)) continue;
 
         if (!first_node) w.writeByte(',') catch {};
         first_node = false;
-        const entry = ctx.store.get(did) orelse continue;
         const eff = resolveEffectiveDb(entry);
         eff.db.rw_lock.lockSharedUncancelable(eff.db.io);
 
@@ -12102,11 +12299,10 @@ fn handleGetDependencyGraph(ctx: ToolContext, params: std.json.Value) ToolError!
     // "yes I observed your imports, here's the per-library count."
     {
         var sys_libs = std.StringHashMap(u32).init(ctx.allocator);
-        for (doc_ids.items) |did| {
+        for (documents) |entry| {
             if (focus_doc_id) |fid| {
-                if (did != fid) continue;
+                if (entry.doc.id != fid) continue;
             }
-            const entry = ctx.store.get(did) orelse continue;
             const eff = resolveEffectiveDb(entry);
             eff.db.rw_lock.lockSharedUncancelable(eff.db.io);
             defer eff.db.rw_lock.unlockShared(eff.db.io);
@@ -12133,7 +12329,7 @@ fn handleGetDependencyGraph(ctx: ToolContext, params: std.json.Value) ToolError!
     }
 
     // Summary stats
-    w.print(",\"total_docs\":{d},\"total_exports\":{d}", .{ doc_ids.items.len, export_index.count() }) catch {};
+    w.print(",\"total_docs\":{d},\"total_exports\":{d}", .{ documents.len, export_index.count() }) catch {};
     if (focus_doc_id) |fid| {
         w.print(",\"focus_doc_id\":{d}", .{fid}) catch {};
     }
@@ -12155,7 +12351,7 @@ fn handleSuggestNames(ctx: ToolContext, params: std.json.Value) ToolError!ToolRe
         return .{ .json_response = resp, .is_error = true };
     };
     defer ctx.allocator.free(addresses);
-    const max_context: u32 = if (getInt(params, "max_context")) |m| @intCast(@max(m, 1)) else 5;
+    const max_context: u32 = if (getInt(params, "max_context")) |m| clampArg(u32, m, 1) else 5;
 
     const entry = ctx.store.get(doc_id) orelse return docNotFoundError(ctx, "suggest_names");
     const eff = resolveEffectiveDb(entry);
@@ -12255,7 +12451,7 @@ fn handleSuggestNames(ctx: ToolContext, params: std.json.Value) ToolError!ToolRe
         w.writeByte(']') catch {};
 
         // Callees: functions called from within this procedure
-        const callees = ensureCalleesCached(eff.entry, eff.db, p.entry, ctx.allocator);
+        const callees = try ensureCalleesCached(eff.entry, eff.db, p.entry);
         w.writeAll(",\"callees\":[") catch {};
         {
             const limit = @min(callees.len, max_context);
@@ -12572,8 +12768,8 @@ fn handleSuggestNames(ctx: ToolContext, params: std.json.Value) ToolError!ToolRe
                 for (collected_strs[0..collected_str_count]) |s| {
                     if (s.len < 4) continue;
                     if (containsCI(s, "failed") or containsCI(s, "cannot") or
-                        std.mem.indexOf(u8, s, "%s: %s") != null or
-                        std.mem.indexOf(u8, s, "error") != null)
+                        std.mem.find(u8, s, "%s: %s") != null or
+                        std.mem.find(u8, s, "error") != null)
                     {
                         has_err_str = true;
                         err_str = s;
@@ -12964,17 +13160,55 @@ const RemakeSignals = struct {
 const RemakeCandidate = struct {
     address: u64,
     score: i32,
-    role_hypothesis: []const u8,
-    why: std.array_list.Managed(RemakeWhy),
+    role_hypothesis: []const u8 = "unknown",
+    why: []const RemakeWhy,
     signals: RemakeSignals,
-    strings_seen: std.array_list.Managed([]const u8),
-    imports_seen: std.array_list.Managed([]const u8),
-    /// v7.13.0 B3 — addresses absorbed during adjacent-aliased dedup.
-    /// Empty when the candidate stands alone. When non-empty, the candidate
-    /// represents a cluster of nearby procs (within ±64 bytes) that shared a
-    /// common string-ref signal — typically compiler-emitted variants or
-    /// adjacent thunks for the same logical subsystem.
-    aliases: std.array_list.Managed(u64),
+    dispatch: bool,
+    strings_seen: []const []const u8,
+    aliases: std.ArrayList(u64) = .empty,
+    absorbed: bool = false,
+};
+
+/// Only three distinct addresses and the first four bytes of each name
+/// affect the dispatch heuristic. Count all call sites separately.
+const CallEvidence = struct {
+    distinct: [DISPATCH_MIN_CALLEES]u64 = undefined,
+    n: usize = 0,
+    total: usize = 0,
+    first: ?[]const u8 = null,
+    shared_prefix: bool = true,
+
+    fn visit(self: *CallEvidence, target: u64, name: ?[]const u8) void {
+        self.total += 1;
+        if (self.n != self.distinct.len and std.mem.findScalar(u64, self.distinct[0..self.n], target) == null) {
+            self.distinct[self.n] = target;
+            self.n += 1;
+        }
+        if (!self.shared_prefix) return;
+        const next = name orelse return;
+        if (self.first) |first| {
+            self.shared_prefix = first.len >= 4 and next.len >= 4 and std.mem.eql(u8, first[0..4], next[0..4]);
+        } else self.first = next;
+    }
+
+    fn isDispatch(self: *const CallEvidence) bool {
+        return self.n == self.distinct.len and !self.shared_prefix;
+    }
+};
+
+const EvidenceNames = struct {
+    values: [8][]const u8 = undefined,
+    count: usize = 0,
+
+    fn append(self: *EvidenceNames, name: []const u8) void {
+        if (name.len == 0 or self.count == self.values.len) return;
+        for (self.items()) |old| if (eql(old, name)) return;
+        self.values[self.count] = name;
+        self.count += 1;
+    }
+    fn items(self: *const EvidenceNames) []const []const u8 {
+        return self.values[0..self.count];
+    }
 };
 
 /// Case-insensitive substring containment. Returns true for an empty needle.
@@ -13003,7 +13237,7 @@ fn rfContains(haystack: []const u8, needle: []const u8) bool {
 fn rfMatchesPatternList(haystack: []const u8, pattern: []const u8) bool {
     var rest = pattern;
     while (rest.len > 0) {
-        const sep = std.mem.indexOfScalar(u8, rest, '|');
+        const sep = std.mem.findScalar(u8, rest, '|');
         const raw = if (sep) |pos| rest[0..pos] else rest;
         const item = trimString(raw);
         if (item.len > 0 and rfContains(haystack, item)) return true;
@@ -13045,7 +13279,7 @@ fn rfAnyPatternMatch(haystack: []const u8, patterns: []const []const u8) bool {
 /// v7.12.1 W5: stop-word filter for goal tokenizer. Pre-fix, generic prompt
 /// words like "and"/"the"/"tool" matched as substrings against function names
 /// (e.g. "and" → "_DisposeCommand"), promoting destructors and boilerplate
-/// in frontier candidates. Field test: GeForceNOWRelaunch + /usr/bin/plutil.
+/// in frontier candidates.
 const RF_STOP_WORDS = std.StaticStringMap(void).initComptime(.{
     .{ "and", {} },       .{ "are", {} },        .{ "the", {} },     .{ "its", {} },
     .{ "for", {} },       .{ "from", {} },       .{ "with", {} },    .{ "what", {} },
@@ -13090,18 +13324,22 @@ fn rfTokenizeGoal(allocator: Allocator, goal: []const u8) std.array_list.Managed
 /// Known-import categories that count as "external interface" evidence and
 /// usually anchor remake-relevant boundaries.
 fn rfIsExternalImport(name: []const u8) bool {
-    return containsAnyCI(name, &.{
-        // network
-        "socket",   "connect", "send",   "recv", "bind", "listen", "accept", "curl",   "http",
-        // file/IO
-        "fopen",    "fread",   "fwrite", "open", "read", "write",  "close",  "stat",
-        // crypto
-          "crypto",
-        "ssl",      "tls",     "aes",    "sha",  "rsa",  "hmac",   "evp_",
-        // db
-          "sqlite", "mysql",
-        "postgres", "redis",
-    });
+    const Spec = struct { keywords: []const []const u8 };
+    const Match = keywords.Matcher([_]Spec{.{
+        .keywords = &.{
+            // network
+            "socket",   "connect", "send",   "recv", "bind", "listen", "accept", "curl",   "http",
+            // file/IO
+            "fopen",    "fread",   "fwrite", "open", "read", "write",  "close",  "stat",
+            // crypto
+              "crypto",
+            "ssl",      "tls",     "aes",    "sha",  "rsa",  "hmac",   "evp_",
+            // db
+              "sqlite", "mysql",
+            "postgres", "redis",
+        },
+    }});
+    return Match.matches(name) != 0;
 }
 
 fn rfIsParserImport(name: []const u8) bool {
@@ -13149,7 +13387,7 @@ fn rfRoleHypothesis(
     db: *const Database,
     proc_name: ?[]const u8,
     callees: []const u64,
-    callees_resolved: []const ?[]const u8,
+    is_dispatch: bool,
     string_count: u32,
     is_entry_point: bool,
 ) []const u8 {
@@ -13167,8 +13405,8 @@ fn rfRoleHypothesis(
     var any_validator_imp = false;
     var any_crypto_imp = false;
     var any_err_imp = false;
-    for (callees_resolved) |maybe_name| {
-        const name = maybe_name orelse continue;
+    for (callees) |target| {
+        const name = if (db.imports.get(target)) |imp| imp.name else db.resolveName(target) orelse continue;
         if (!any_parser_imp and rfIsParserImport(name)) any_parser_imp = true;
         if (!any_resource_imp and rfIsResourceAdapterImport(name)) any_resource_imp = true;
         if (!any_validator_imp and rfIsValidatorImport(name)) any_validator_imp = true;
@@ -13181,33 +13419,7 @@ fn rfRoleHypothesis(
     if (any_resource_imp) return "resource_adapter";
     if (any_err_imp) return "error_handler";
 
-    // dispatcher: ≥3 distinct callees, no shared 4-char prefix, no own strings.
-    if (string_count == 0 and callees.len >= DISPATCH_MIN_CALLEES) {
-        var distinct = std.AutoHashMap(u64, void).init(db.allocator);
-        defer distinct.deinit();
-        for (callees) |c| distinct.put(c, {}) catch {};
-        if (distinct.count() >= DISPATCH_MIN_CALLEES) {
-            // Check no shared 4-char prefix among resolved names.
-            var first_name: ?[]const u8 = null;
-            var shared = true;
-            for (callees_resolved) |maybe_name| {
-                const name = maybe_name orelse continue;
-                if (first_name == null) {
-                    first_name = name;
-                    continue;
-                }
-                const a = first_name.?;
-                const b = name;
-                const min_len = @min(@min(a.len, b.len), @as(usize, 4));
-                if (min_len < 4 or !std.mem.eql(u8, a[0..min_len], b[0..min_len])) {
-                    shared = false;
-                    break;
-                }
-            }
-            if (!shared) return "dispatcher";
-        }
-    }
-
+    if (string_count == 0 and is_dispatch) return "dispatcher";
     return "unknown";
 }
 
@@ -13237,16 +13449,12 @@ fn rfBuildVisited(
 
 /// Build a sorted ascending list of all procedure entry addresses in the DB.
 /// Determinism anchor: every later loop iterates this list in the same order.
-fn rfSortedProcedures(allocator: Allocator, db: *const Database) []u64 {
-    var keys = std.array_list.Managed(u64).init(allocator);
+fn rfSortedProcedures(allocator: Allocator, db: *const Database) ![]u64 {
+    const keys = try allocator.alloc(u64, db.procedures.count());
     var it = db.procedures.keyIterator();
-    while (it.next()) |k| keys.append(k.*) catch {};
-    std.mem.sort(u64, keys.items, {}, struct {
-        fn lt(_: void, a: u64, b: u64) bool {
-            return a < b;
-        }
-    }.lt);
-    return keys.toOwnedSlice() catch &.{};
+    for (keys) |*key| key.* = it.next().?.*;
+    std.sort.pdq(u64, keys, {}, std.sort.asc(u64));
+    return keys;
 }
 
 fn rfPushWhy(allocator: Allocator, list: *std.array_list.Managed(RemakeWhy), source: []const u8, confidence: []const u8, text: []const u8) void {
@@ -13255,21 +13463,9 @@ fn rfPushWhy(allocator: Allocator, list: *std.array_list.Managed(RemakeWhy), sou
     list.append(.{ .source = source, .confidence = confidence, .text = text }) catch {};
 }
 
-fn rfAppendUnique(list: *std.array_list.Managed([]const u8), s: []const u8, max_items: usize) void {
-    if (s.len == 0 or list.items.len >= max_items) return;
-    for (list.items) |existing| {
-        if (std.mem.eql(u8, existing, s)) return;
-    }
-    list.append(s) catch {};
-}
-
-fn handleGetRemakeFrontier(ctx: ToolContext, params: std.json.Value) ToolError!ToolResult {
+fn handleGetRemakeFrontier(ctx: ToolContext, params: std.json.Value, entry: *DocumentEntry) ToolError!ToolResult {
     const start = timestampMs(ctx.io);
-
-    const doc_id: u64 = resolveDocId(ctx, params) orelse {
-        return docNotFoundErrorFull(ctx, "get_remake_frontier", params);
-    };
-    const entry = ctx.store.get(doc_id) orelse return docNotFoundError(ctx, "get_remake_frontier");
+    const doc_id = entry.doc.id;
     const eff = resolveEffectiveDb(entry);
     const allocator = ctx.allocator;
 
@@ -13277,21 +13473,21 @@ fn handleGetRemakeFrontier(ctx: ToolContext, params: std.json.Value) ToolError!T
     const goal: []const u8 = getString(params, "goal") orelse "";
     const max_candidates: usize = blk: {
         const v = getInt(params, "max_candidates") orelse 24;
-        break :blk @min(@as(usize, @intCast(@max(v, 1))), 128);
+        break :blk @min(clampArg(usize, v, 1), 128);
     };
     const max_batch: usize = blk: {
         const v = getInt(params, "max_batch") orelse 12;
-        break :blk @min(@as(usize, @intCast(@max(v, 1))), 50);
+        break :blk @min(clampArg(usize, v, 1), 50);
     };
     const depth: u32 = blk: {
         const v = getInt(params, "depth") orelse 1;
-        break :blk @min(@as(u32, @intCast(@max(v, 0))), 3);
+        break :blk @min(clampArg(u32, v, 0), 3);
     };
     const scan_budget: usize = blk: {
         const v = getInt(params, "scan_budget") orelse 50000;
         // v7.12 W11: cap lowered from 200000 → 100000 to bound worst-case
         // wall time on 1M+-proc binaries.
-        break :blk @min(@as(usize, @intCast(@max(v, 1000))), 100000);
+        break :blk @min(clampArg(usize, v, 1000), 100000);
     };
 
     // Read-only shared lock; auto-release.
@@ -13349,7 +13545,7 @@ fn handleGetRemakeFrontier(ctx: ToolContext, params: std.json.Value) ToolError!T
         var vit = visited.keyIterator();
         while (vit.next()) |k| {
             const proc = eff.db.getProcedureContaining(k.*) orelse continue;
-            const range_end = proc.entry + @max(proc.size, 256);
+            const range_end = proc.entry +| @max(proc.size, 256);
             const refs = eff.db.xrefs.getRefsFromRange(proc.entry, range_end);
             for (refs) |xr| {
                 if (eff.db.getString(xr.to)) |s| {
@@ -13364,16 +13560,13 @@ fn handleGetRemakeFrontier(ctx: ToolContext, params: std.json.Value) ToolError!T
     }
 
     // Deterministic procedure ordering: ascending entry address.
-    const proc_keys = rfSortedProcedures(allocator, eff.db);
-
-    // Per-procedure scoring is independent. We do it serially: ParallelFor
-    // requires hand-rolled allocator sharding (every per-proc allocation —
-    // why[] strings, signal lists — must come from a thread-local arena to
-    // avoid ArrayList contention on `allocator`). For v7.10.0 that's not
-    // worth the complexity; serial scoring of <=200k procs is fast enough.
-
+    const proc_keys = try rfSortedProcedures(allocator, eff.db);
     var candidates = std.array_list.Managed(RemakeCandidate).init(allocator);
-    candidates.ensureTotalCapacity(@min(proc_keys.len, max_candidates * 4)) catch {};
+    try candidates.ensureTotalCapacityPrecise(@min(proc_keys.len, scan_budget));
+    const compare_visited = visited.count() > 0;
+    // Adjacent windows can reference the same string many times. Both hits
+    // and misses are valid for this read-locked snapshot.
+    var resources = std.AutoHashMap(u64, bool).init(allocator);
 
     // v7.13.0 B7 — wall-clock guard: cap the per-proc scan at 3 seconds.
     // Pre-fix, dense procedure scans could take several seconds per
@@ -13398,13 +13591,14 @@ fn handleGetRemakeFrontier(ctx: ToolContext, params: std.json.Value) ToolError!T
 
         const proc = eff.db.procedures.get(proc_entry) orelse continue;
         const proc_name = proc.name orelse eff.db.resolveName(proc_entry);
-        const range_end = proc.entry + @max(proc.size, 256);
+        const range_end = proc.entry +| @max(proc.size, 256);
 
         // Range-scan the proc body once for strings + call targets.
         const refs = eff.db.xrefs.getRefsFromRange(proc.entry, range_end);
         var sigs = RemakeSignals{};
-        var strings_seen = std.array_list.Managed([]const u8).init(allocator);
-        var imports_seen = std.array_list.Managed([]const u8).init(allocator);
+        var strings_seen = EvidenceNames{};
+        var imports_seen = EvidenceNames{};
+        var calls: CallEvidence = .{};
         var pattern_string_hit: ?[]const u8 = null;
         var pattern_import_hit: ?[]const u8 = null;
         var resource_string_hit: ?[]const u8 = null;
@@ -13414,14 +13608,17 @@ fn handleGetRemakeFrontier(ctx: ToolContext, params: std.json.Value) ToolError!T
         for (refs) |xr| {
             if (eff.db.getString(xr.to)) |s| {
                 sigs.string_count +%= 1;
-                rfAppendUnique(&strings_seen, s.value, 8);
+                strings_seen.append(s.value);
                 if (patterns.len > 0 and pattern_string_hit == null and rfAnyPatternMatch(s.value, patterns)) {
                     pattern_string_hit = s.value;
                 }
                 if (!has_resource_string) {
-                    var cats: [MAX_CAP_CATS][]const u8 = undefined;
-                    const cat_count = categorizeCapability(s.value, &cats);
-                    if (cat_count > 0) {
+                    const cached = try resources.getOrPut(xr.to);
+                    if (!cached.found_existing) {
+                        var cats: [MAX_CAP_CATS][]const u8 = undefined;
+                        cached.value_ptr.* = categorizeCapability(s.value, &cats) != 0;
+                    }
+                    if (cached.value_ptr.*) {
                         has_resource_string = true;
                         sigs.resources +%= 1;
                         resource_string_hit = s.value;
@@ -13431,9 +13628,10 @@ fn handleGetRemakeFrontier(ctx: ToolContext, params: std.json.Value) ToolError!T
             if (xr.xref_type == .call) {
                 // Resolve the callee name (import name preferred).
                 const imp_opt: ?[]const u8 = if (eff.db.imports.get(xr.to)) |imp| imp.name else eff.db.resolveName(xr.to);
+                calls.visit(xr.to, imp_opt);
                 if (imp_opt) |imp_name| {
                     sigs.import_count +%= 1;
-                    rfAppendUnique(&imports_seen, imp_name, 8);
+                    if (compare_visited) imports_seen.append(imp_name);
                     if (patterns.len > 0 and pattern_import_hit == null and rfAnyPatternMatch(imp_name, patterns)) {
                         pattern_import_hit = imp_name;
                     }
@@ -13447,22 +13645,17 @@ fn handleGetRemakeFrontier(ctx: ToolContext, params: std.json.Value) ToolError!T
         }
 
         // Caller / callee counts.
-        var caller_count: u32 = 0;
-        for (eff.db.xrefs.getRefsTo(proc_entry)) |xr| {
-            if (xr.xref_type == .call) caller_count +%= 1;
+        sigs.callers = @intCast(countCallXrefsToAddress(eff.db, proc_entry));
+        if (proc.size == 0) {
+            // In overlapping ranges an unsized entry can belong to a parent.
+            calls = .{};
+            for (try ensureCalleesCached(eff.entry, eff.db, proc_entry)) |target| {
+                const name = if (eff.db.imports.get(target)) |imp| imp.name else eff.db.resolveName(target);
+                calls.visit(target, name);
+            }
         }
-        sigs.callers = caller_count;
-        const callees = ensureCalleesCached(eff.entry, eff.db, proc_entry, allocator);
-        sigs.callees = @intCast(@min(callees.len, std.math.maxInt(u32)));
+        sigs.callees = @intCast(calls.total);
 
-        // Resolve callee names once for role hypothesis + dispatcher checks.
-        var callees_resolved = std.array_list.Managed(?[]const u8).init(allocator);
-        for (callees) |c| {
-            const n: ?[]const u8 = if (eff.db.imports.get(c)) |imp| imp.name else eff.db.resolveName(c);
-            callees_resolved.append(n) catch break;
-        }
-
-        // ---- Score this procedure ----
         var score: i32 = 0;
         var why_list = std.array_list.Managed(RemakeWhy).init(allocator);
 
@@ -13479,23 +13672,23 @@ fn handleGetRemakeFrontier(ctx: ToolContext, params: std.json.Value) ToolError!T
                 var s = SCORE_NAME_PATTERN;
                 if (goal_bias_active) s = @divTrunc(s * SCORE_GOAL_BIAS_NUM, SCORE_GOAL_BIAS_DEN);
                 score += s;
-                const txt = std.fmt.allocPrint(allocator, "name matches pattern: {s}", .{n}) catch "pattern_match name";
+                const txt = allocator.print("name matches pattern: {s}", .{n}) catch "pattern_match name";
                 rfPushWhy(allocator, &why_list, "pattern_match", "high", txt);
             }
             if (goal_active) {
                 for (goal_tokens.items) |tok| {
                     if (rfContains(n, tok)) {
                         score += SCORE_GOAL_KEYWORD;
-                        const txt = std.fmt.allocPrint(allocator, "name matches goal keyword '{s}'", .{tok}) catch "goal keyword";
+                        const txt = allocator.print("name matches goal keyword '{s}'", .{tok}) catch "goal keyword";
                         rfPushWhy(allocator, &why_list, "goal_keyword", "medium", txt);
                         break;
                     }
                 }
             }
             // Name quality: not a thunk/stub, has letters.
-            const looks_decent = n.len >= 4 and !std.mem.startsWith(u8, n, "sub_") and !std.mem.startsWith(u8, n, "loc_") and !rfIsLibraryWrapperName(n);
-            if (looks_decent) score += SCORE_NAME_QUALITY;
-            if (rfIsLibraryWrapperName(n)) score += PENALTY_LIBRARY_WRAPPER;
+            const wrapper = rfIsLibraryWrapperName(n);
+            if (!wrapper and n.len >= 4 and !std.mem.startsWith(u8, n, "sub_") and !std.mem.startsWith(u8, n, "loc_")) score += SCORE_NAME_QUALITY;
+            if (wrapper) score += PENALTY_LIBRARY_WRAPPER;
         }
 
         if (pattern_string_hit) |s| {
@@ -13503,90 +13696,65 @@ fn handleGetRemakeFrontier(ctx: ToolContext, params: std.json.Value) ToolError!T
             if (goal_bias_active) bump = @divTrunc(bump * SCORE_GOAL_BIAS_NUM, SCORE_GOAL_BIAS_DEN);
             score += bump;
             const slim = s[0..@min(s.len, 80)];
-            const txt = std.fmt.allocPrint(allocator, "references string matching pattern: {s}", .{slim}) catch "pattern_match string";
+            const txt = allocator.print("references string matching pattern: {s}", .{slim}) catch "pattern_match string";
             rfPushWhy(allocator, &why_list, "string_ref", "high", txt);
         }
         if (pattern_import_hit) |n| {
             var bump = SCORE_IMPORT_PATTERN;
             if (goal_bias_active) bump = @divTrunc(bump * SCORE_GOAL_BIAS_NUM, SCORE_GOAL_BIAS_DEN);
             score += bump;
-            const txt = std.fmt.allocPrint(allocator, "calls import matching pattern: {s}", .{n}) catch "pattern_match import";
+            const txt = allocator.print("calls import matching pattern: {s}", .{n}) catch "pattern_match import";
             rfPushWhy(allocator, &why_list, "import_call", "high", txt);
         }
         if (has_resource_string) {
             score += SCORE_RESOURCE_STRING;
             const rs: []const u8 = resource_string_hit orelse "";
             const sample = rs[0..@min(rs.len, 80)];
-            const txt = std.fmt.allocPrint(allocator, "references resource/config string '{s}'", .{sample}) catch "resource string";
+            const txt = allocator.print("references resource/config string '{s}'", .{sample}) catch "resource string";
             rfPushWhy(allocator, &why_list, "string_ref", "medium", txt);
         }
         if (has_external_import) {
             score += SCORE_EXTERNAL_IMPORT;
-            const txt = std.fmt.allocPrint(allocator, "calls external import {s}", .{external_import_hit orelse ""}) catch "external import";
+            const txt = allocator.print("calls external import {s}", .{external_import_hit orelse ""}) catch "external import";
             rfPushWhy(allocator, &why_list, "import_call", "high", txt);
         }
         if (sigs.callers >= HIGH_CONNECTIVITY_THRESHOLD or sigs.callees >= HIGH_CONNECTIVITY_THRESHOLD) {
             score += SCORE_HIGH_CONNECTIVITY;
-            const txt = std.fmt.allocPrint(allocator, "high connectivity: {d} callers, {d} callees", .{ sigs.callers, sigs.callees }) catch "graph connectivity";
+            const txt = allocator.print("high connectivity: {d} callers, {d} callees", .{ sigs.callers, sigs.callees }) catch "graph connectivity";
             rfPushWhy(allocator, &why_list, "graph", "medium", txt);
         }
 
-        // Dispatch fan-out heuristic: ≥3 distinct callees with no shared 4-char prefix.
-        if (callees.len >= DISPATCH_MIN_CALLEES) {
-            var distinct = std.AutoHashMap(u64, void).init(allocator);
-            defer distinct.deinit();
-            for (callees) |c| distinct.put(c, {}) catch {};
-            if (distinct.count() >= DISPATCH_MIN_CALLEES) {
-                // Check for shared prefix in resolved names.
-                var first_name: ?[]const u8 = null;
-                var shared = true;
-                for (callees_resolved.items) |maybe_name| {
-                    const name = maybe_name orelse continue;
-                    if (first_name == null) {
-                        first_name = name;
-                        continue;
-                    }
-                    const a = first_name.?;
-                    const b = name;
-                    const min_len = @min(@min(a.len, b.len), @as(usize, 4));
-                    if (min_len < 4 or !std.mem.eql(u8, a[0..min_len], b[0..min_len])) {
-                        shared = false;
-                        break;
-                    }
-                }
-                if (!shared) {
-                    score += SCORE_DISPATCH_FANOUT;
-                    rfPushWhy(allocator, &why_list, "graph", "medium", "dispatch fan-out (≥3 distinct callees, no shared prefix)");
-                }
-            }
+        if (calls.isDispatch()) {
+            score += SCORE_DISPATCH_FANOUT;
+            rfPushWhy(allocator, &why_list, "graph", "medium", "dispatch fan-out (≥3 distinct callees, no shared prefix)");
         }
 
         // Wrapper/thunk filter.
-        if (rfLooksLikeThunk(proc.size, callees.len, sigs.string_count)) {
+        if (rfLooksLikeThunk(proc.size, calls.total, sigs.string_count)) {
             score += PENALTY_THUNK;
             rfPushWhy(allocator, &why_list, "graph", "low", "looks like single-callee thunk/stub");
         }
         // Tiny leaf penalty.
-        if (proc.size > 0 and proc.size < TINY_LEAF_MAX_INSNS * 4 and callees.len == 0) {
+        if (proc.size > 0 and proc.size < TINY_LEAF_MAX_INSNS * 4 and calls.total == 0) {
             score += PENALTY_TINY_LEAF;
         }
 
         // Novelty vs visited evidence.
-        if (visited.count() > 0 or visited_strings.count() > 0 or visited_imports.count() > 0) {
+        if (compare_visited) {
             var new_strings: u32 = 0;
             var new_imports: u32 = 0;
-            for (strings_seen.items) |s| {
+            for (strings_seen.items()) |s| {
                 if (visited_strings.get(s) == null) new_strings += 1;
             }
-            for (imports_seen.items) |n| {
+            for (imports_seen.items()) |n| {
                 if (visited_imports.get(n) == null) new_imports += 1;
             }
             if (new_strings >= 2 or new_imports >= 2) {
                 score += SCORE_NOVELTY_NEW_EVIDENCE;
                 rfPushWhy(allocator, &why_list, "novelty", "medium", "adds ≥2 new strings or imports vs visited set");
             }
-            const total_strings = strings_seen.items.len;
-            const total_imports = imports_seen.items.len;
+            const total_strings = strings_seen.items().len;
+            const total_imports = imports_seen.items().len;
             const subsumed = (total_strings + total_imports) > 0 and new_strings == 0 and new_imports == 0;
             if (subsumed) score += PENALTY_SUBSUMED;
         }
@@ -13601,128 +13769,66 @@ fn handleGetRemakeFrontier(ctx: ToolContext, params: std.json.Value) ToolError!T
         // Seeds always survive even if score went negative.
         if (!is_seed and score <= 0 and why_list.items.len == 0) continue;
 
-        // Role hypothesis.
-        const is_entry_pt = (proc_entry == eff.entry.doc.entry_point);
-        const role = rfRoleHypothesis(
-            eff.db,
-            proc_name,
-            callees,
-            callees_resolved.items,
-            sigs.string_count,
-            is_entry_pt,
-        );
-
-        candidates.append(.{
+        candidates.appendAssumeCapacity(.{
             .address = proc_entry,
             .score = score,
-            .role_hypothesis = role,
-            .why = why_list,
+            .why = why_list.items,
             .signals = sigs,
-            .strings_seen = strings_seen,
-            .imports_seen = imports_seen,
-            .aliases = std.array_list.Managed(u64).init(allocator),
-        }) catch break;
+            .dispatch = calls.isDispatch(),
+            .strings_seen = try allocator.dupe([]const u8, strings_seen.items()),
+        });
     }
 
-    // Sort: descending score, ties ascending address.
-    std.mem.sort(RemakeCandidate, candidates.items, {}, struct {
-        fn lessThan(_: void, a: RemakeCandidate, b: RemakeCandidate) bool {
+    // The scan is already in ascending address order. Fold neighbors before
+    // ranking so duplicate evidence never displaces a genuine top result.
+    for (candidates.items, 0..) |*left, i| {
+        if (left.absorbed or left.strings_seen.len == 0) continue;
+        for (candidates.items[i + 1 ..]) |*right| {
+            if (right.address - left.address > 64) break;
+            if (right.absorbed) continue;
+            const overlap = for (left.strings_seen) |a| {
+                for (right.strings_seen) |b| {
+                    if (eql(a, b)) break;
+                } else continue;
+                break true;
+            } else false;
+            if (!overlap) continue;
+            const winner = if (left.score >= right.score) left else right;
+            const loser = if (winner == left) right else left;
+            try winner.aliases.append(allocator, loser.address);
+            loser.absorbed = true;
+        }
+    }
+    // Keep stable pointers into the now fixed array. Sorting pointers avoids
+    // moving the evidence and alias lists during every comparison.
+    const ranked = try allocator.alloc(*RemakeCandidate, candidates.items.len);
+    var n_ranked: usize = 0;
+    for (candidates.items) |*c| {
+        if (c.absorbed) continue;
+        ranked[n_ranked] = c;
+        n_ranked += 1;
+    }
+    std.sort.pdq(*RemakeCandidate, ranked[0..n_ranked], {}, struct {
+        fn lessThan(_: void, a: *RemakeCandidate, b: *RemakeCandidate) bool {
             if (a.score != b.score) return a.score > b.score;
             return a.address < b.address;
         }
     }.lessThan);
-
-    // v7.13.0 B3 — adjacent-aliased candidate dedup.
-    // Field test: `sandboxd` burned 5/24 frontier slots on procs within ±64
-    // bytes sharing the same string-ref signal; libCommCenterAWDMetrics had
-    // 24 consecutive `MergePartialFromCodedStream` candidates. We collapse
-    // adjacent procs that share at least one string ref into the highest-
-    // scoring representative, surfacing the absorbed addresses in `aliases[]`
-    // so the LLM can still reach them if needed.
-    //
-    // Implementation: build an address-sorted view (separate from the score-
-    // sorted list), walk pairs within ±64 bytes, and if their `strings_seen`
-    // sets overlap, mark the lower-scored as absorbed.
-    if (candidates.items.len > 1) {
-        // Sort candidates by address into a parallel index for the merge pass.
-        const AddrIdx = struct { addr: u64, src_idx: usize };
-        var addr_idx_list = std.array_list.Managed(AddrIdx).init(allocator);
-        addr_idx_list.ensureTotalCapacity(candidates.items.len) catch {};
-        for (candidates.items, 0..) |c, i| {
-            addr_idx_list.append(.{ .addr = c.address, .src_idx = i }) catch {};
-        }
-        std.mem.sort(AddrIdx, addr_idx_list.items, {}, struct {
-            fn lt(_: void, a: AddrIdx, b: AddrIdx) bool {
-                return a.addr < b.addr;
-            }
-        }.lt);
-
-        // For each address-adjacent pair within ±64 bytes that shares a
-        // string signal, mark the lower-scored as absorbed and record its
-        // address on the higher-scored candidate's aliases list.
-        var absorbed = std.AutoHashMap(usize, void).init(allocator);
-        defer absorbed.deinit();
-
-        {
-            // Pairwise merging borrows candidate pointers while nested alias
-            // lists grow. End the borrow before compacting the outer list.
-            candidates.lockPointers();
-            defer candidates.unlockPointers();
-            var i: usize = 0;
-            while (i + 1 < addr_idx_list.items.len) : (i += 1) {
-                const a_view = addr_idx_list.items[i];
-                if (absorbed.contains(a_view.src_idx)) continue;
-                var j: usize = i + 1;
-                while (j < addr_idx_list.items.len) : (j += 1) {
-                    const b_view = addr_idx_list.items[j];
-                    if (absorbed.contains(b_view.src_idx)) continue;
-                    // Distance check: ±64 bytes.
-                    const dist = if (b_view.addr > a_view.addr) b_view.addr - a_view.addr else a_view.addr - b_view.addr;
-                    if (dist > 64) break;
-
-                    // String-signal overlap: any shared string in strings_seen.
-                    const a_c = &candidates.items[a_view.src_idx];
-                    const b_c = &candidates.items[b_view.src_idx];
-                    var overlap = false;
-                    for (a_c.strings_seen.items) |sa| {
-                        for (b_c.strings_seen.items) |sb| {
-                            if (std.mem.eql(u8, sa, sb)) {
-                                overlap = true;
-                                break;
-                            }
-                        }
-                        if (overlap) break;
-                    }
-                    if (!overlap) continue;
-
-                    // Absorb the lower-scored. Preserve the higher-scored.
-                    const winner_idx = if (a_c.score >= b_c.score) a_view.src_idx else b_view.src_idx;
-                    const loser_idx = if (winner_idx == a_view.src_idx) b_view.src_idx else a_view.src_idx;
-                    candidates.items[winner_idx].aliases.append(candidates.items[loser_idx].address) catch {};
-                    absorbed.put(loser_idx, {}) catch {};
-                }
-            }
-        }
-
-        // Compact: drop absorbed entries.
-        if (absorbed.count() > 0) {
-            var write_i: usize = 0;
-            for (candidates.items, 0..) |c, idx| {
-                if (absorbed.contains(idx)) continue;
-                candidates.items[write_i] = c;
-                write_i += 1;
-            }
-            candidates.shrinkRetainingCapacity(write_i);
-        }
-    }
 
     // Optional one-hop graph expansion. We don't *add* expansion candidates
     // (they'd push real evidence hits out of the top N). Instead, depth is a
     // strategy hint surfaced in `meta` and used when emitting `next[]` calls
     // (scope=cluster vs single).
 
-    const total_candidates = candidates.items.len;
+    const total_candidates = n_ranked;
     const returned = @min(total_candidates, max_candidates);
+    // Role classification is independent of ranking and alias selection.
+    for (ranked[0..returned]) |c| {
+        const proc = eff.db.procedures.get(c.address).?;
+        const name = proc.name orelse eff.db.resolveName(c.address);
+        const targets = try ensureCalleesCached(eff.entry, eff.db, c.address);
+        c.role_hypothesis = rfRoleHypothesis(eff.db, name, targets, c.dispatch, c.signals.string_count, c.address == eff.entry.doc.entry_point);
+    }
 
     // ---- Coverage gaps (heuristic, hard-capped at 5) ----
     var seen_role_boundary = false;
@@ -13734,7 +13840,7 @@ fn handleGetRemakeFrontier(ctx: ToolContext, params: std.json.Value) ToolError!T
     var seen_role_error = false;
     var seen_role_validator = false;
     var seen_role_codec = false;
-    for (candidates.items[0..returned]) |c| {
+    for (ranked[0..returned]) |c| {
         if (std.mem.eql(u8, c.role_hypothesis, "boundary")) seen_role_boundary = true;
         if (std.mem.eql(u8, c.role_hypothesis, "parser")) seen_role_parser = true;
         if (std.mem.eql(u8, c.role_hypothesis, "resource_adapter")) seen_role_resource = true;
@@ -13750,12 +13856,11 @@ fn handleGetRemakeFrontier(ctx: ToolContext, params: std.json.Value) ToolError!T
     w.print("{{\"snapshot_id\":{d}", .{eff.db.getSnapshotId()}) catch {};
     w.print(",\"doc_id\":{d}", .{doc_id}) catch {};
     w.writeAll(",\"doc_name\":") catch {};
-    json.writeJsonString(w, std.fs.path.basename(eff.entry.doc.path)) catch {};
+    json.writeJsonString(w, std.Io.Dir.path.basename(eff.entry.doc.path)) catch {};
     w.writeAll(",\"goal\":") catch {};
     json.writeJsonString(w, goal) catch {};
     {
-        const strat = std.fmt.allocPrint(
-            allocator,
+        const strat = allocator.print(
             "pattern+seed expansion (depth={d}, budget={d})",
             .{ depth, scan_budget },
         ) catch "pattern+seed expansion";
@@ -13764,7 +13869,7 @@ fn handleGetRemakeFrontier(ctx: ToolContext, params: std.json.Value) ToolError!T
     }
 
     w.writeAll(",\"frontier\":[") catch {};
-    for (candidates.items[0..returned], 0..) |c, i| {
+    for (ranked[0..returned], 0..) |c, i| {
         if (i > 0) w.writeByte(',') catch {};
         const out_addr = applyRebaseDelta(c.address, eff.delta);
         w.writeAll("{\"address\":") catch {};
@@ -13788,7 +13893,7 @@ fn handleGetRemakeFrontier(ctx: ToolContext, params: std.json.Value) ToolError!T
                 json.writeJsonString(w, raw) catch {};
             } else {
                 var buf2: [40]u8 = undefined;
-                const fallback = std.fmt.bufPrint(&buf2, "sub_{x}", .{out_addr}) catch "sub_unknown";
+                const fallback = std.mem.print(&buf2, "sub_{x}", .{out_addr}) catch "sub_unknown";
                 w.writeAll(",\"name\":") catch {};
                 json.writeJsonString(w, fallback) catch {};
             }
@@ -13797,7 +13902,7 @@ fn handleGetRemakeFrontier(ctx: ToolContext, params: std.json.Value) ToolError!T
             json.writeJsonString(w, raw) catch {};
         } else {
             var buf2: [40]u8 = undefined;
-            const fallback = std.fmt.bufPrint(&buf2, "sub_{x}", .{out_addr}) catch "sub_unknown";
+            const fallback = std.mem.print(&buf2, "sub_{x}", .{out_addr}) catch "sub_unknown";
             w.writeAll(",\"name\":") catch {};
             json.writeJsonString(w, fallback) catch {};
         }
@@ -13805,7 +13910,7 @@ fn handleGetRemakeFrontier(ctx: ToolContext, params: std.json.Value) ToolError!T
         w.writeAll(",\"role_hypothesis\":") catch {};
         json.writeJsonString(w, c.role_hypothesis) catch {};
         w.writeAll(",\"why\":[") catch {};
-        for (c.why.items, 0..) |why, wi| {
+        for (c.why, 0..) |why, wi| {
             if (wi > 0) w.writeByte(',') catch {};
             w.writeAll("{\"source\":") catch {};
             json.writeJsonString(w, why.source) catch {};
@@ -13832,7 +13937,7 @@ fn handleGetRemakeFrontier(ctx: ToolContext, params: std.json.Value) ToolError!T
         }
 
         // next[] — exact MCP calls the harness should fan out.
-        const hex = std.fmt.allocPrint(allocator, "0x{x}", .{out_addr}) catch "0x0";
+        const hex = allocator.print("0x{x}", .{out_addr}) catch "0x0";
         w.writeAll(",\"next\":[") catch {};
         // get_semantic_slice view=remake, scope=cluster
         w.writeAll("{\"tool\":\"get_semantic_slice\",\"args\":{") catch {};
@@ -13873,9 +13978,9 @@ fn handleGetRemakeFrontier(ctx: ToolContext, params: std.json.Value) ToolError!T
             json.writeJsonString(w, rationale) catch {};
             w.writeAll(",\"calls\":[") catch {};
             var first_call = true;
-            for (candidates.items[i..batch_end]) |c| {
+            for (ranked[i..batch_end]) |c| {
                 const out_addr = applyRebaseDelta(c.address, eff.delta);
-                const hex = std.fmt.allocPrint(allocator, "0x{x}", .{out_addr}) catch "0x0";
+                const hex = allocator.print("0x{x}", .{out_addr}) catch "0x0";
                 if (!first_call) w.writeByte(',') catch {};
                 first_call = false;
                 w.writeAll("{\"tool\":\"get_semantic_slice\",\"args\":{") catch {};
@@ -14020,7 +14125,7 @@ fn writeStringArray(w: anytype, key: []const u8, items: []const []const u8) void
 /// Parse the immediate value from an ADD instruction's operand string.
 /// Expected format: "Xd, Xn, #0xOFF" or "Xd, Xn, #DEC"
 fn parseStringXrefImmediate(operands: []const u8) ?u64 {
-    const hash_idx = std.mem.indexOf(u8, operands, "#") orelse return null;
+    const hash_idx = std.mem.find(u8, operands, "#") orelse return null;
     const after_hash = operands[hash_idx + 1 ..];
 
     if (after_hash.len >= 2 and after_hash[0] == '0' and after_hash[1] == 'x') {
@@ -14141,11 +14246,8 @@ fn rfIsUbiquitousImport(name: []const u8) bool {
 /// True if the string is mostly punctuation / whitespace / control bytes.
 /// Used to drop "------" / ":" / "()" noise from the top-strings list.
 fn rfIsPurePunctuation(s: []const u8) bool {
-    var alnum: usize = 0;
-    for (s) |c| {
-        if (std.ascii.isAlphanumeric(c)) alnum += 1;
-    }
-    return alnum == 0;
+    for (s) |c| if (std.ascii.isAlphanumeric(c)) return false;
+    return true;
 }
 
 const SubsystemHintSpec = struct {
@@ -14160,23 +14262,6 @@ const SubsystemEvidence = struct {
     text: []const u8,
     address: ?u64 = null,
 };
-
-fn containsAsciiIgnoreCase(haystack: []const u8, needle: []const u8) bool {
-    if (needle.len == 0) return true;
-    if (haystack.len < needle.len) return false;
-    var i: usize = 0;
-    while (i + needle.len <= haystack.len) : (i += 1) {
-        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
-    }
-    return false;
-}
-
-fn matchesSubsystemKeywords(value: []const u8, keywords: []const []const u8) bool {
-    for (keywords) |keyword| {
-        if (containsAsciiIgnoreCase(value, keyword)) return true;
-    }
-    return false;
-}
 
 fn appendSubsystemEvidence(
     evidence: *std.array_list.Managed(SubsystemEvidence),
@@ -14193,47 +14278,6 @@ fn appendSubsystemEvidence(
         .text = if (text.len > 120) text[0..120] else text,
         .address = address,
     });
-}
-
-fn collectSubsystemEvidence(
-    allocator: Allocator,
-    doc: *const types.Document,
-    db: *Database,
-    spec: SubsystemHintSpec,
-) !std.array_list.Managed(SubsystemEvidence) {
-    var evidence = std.array_list.Managed(SubsystemEvidence).init(allocator);
-    errdefer evidence.deinit();
-
-    for (doc.strings.items) |s| {
-        if (evidence.items.len >= 4) return evidence;
-        if (matchesSubsystemKeywords(s.value, spec.keywords)) {
-            try appendSubsystemEvidence(&evidence, "string", s.value, s.address);
-        }
-    }
-    for (doc.imports.items) |imp| {
-        if (evidence.items.len >= 4) return evidence;
-        if (matchesSubsystemKeywords(imp.name, spec.keywords)) {
-            try appendSubsystemEvidence(&evidence, "import", imp.name, imp.address);
-        }
-    }
-
-    var sym_it = db.symbols.iterator();
-    while (sym_it.next()) |entry| {
-        if (evidence.items.len >= 4) return evidence;
-        if (matchesSubsystemKeywords(entry.value_ptr.*, spec.keywords)) {
-            try appendSubsystemEvidence(&evidence, "symbol", entry.value_ptr.*, entry.key_ptr.*);
-        }
-    }
-    var proc_it = db.procedures.iterator();
-    while (proc_it.next()) |entry| {
-        if (evidence.items.len >= 4) return evidence;
-        const name = entry.value_ptr.name orelse continue;
-        if (matchesSubsystemKeywords(name, spec.keywords)) {
-            try appendSubsystemEvidence(&evidence, "procedure", name, entry.key_ptr.*);
-        }
-    }
-
-    return evidence;
 }
 
 fn emitSubsystemHints(
@@ -14261,11 +14305,45 @@ fn emitSubsystemHints(
         .{ .name = "analysis_surface", .reason = "Analysis-tool strings or symbols suggest primary user-facing reverse-engineering workflows.", .pattern = "disassemble_range|get_semantic_slice|get_remake_frontier|annotate|suggest_names|get_binary_context", .keywords = analysis_keywords[0..] },
     };
 
+    // Match all six groups together. Traversal order and each group's
+    // four-element evidence limit remain identical to independent passes.
+    const Collector = struct {
+        const Match = keywords.Matcher(specs);
+        lists: [specs.len]std.array_list.Managed(SubsystemEvidence),
+        active: u8 = (1 << specs.len) - 1,
+
+        fn visit(c: *@This(), kind: []const u8, text: []const u8, address: u64) !void {
+            var hits = Match.matches(text) & c.active;
+            while (hits != 0) : (hits &= hits - 1) {
+                const i: u3 = @intCast(@ctz(hits));
+                try appendSubsystemEvidence(&c.lists[i], kind, text, address);
+                if (c.lists[i].items.len == 4) c.active &= ~(@as(u8, 1) << i);
+            }
+        }
+    };
+    var hints: Collector = .{ .lists = @splat(.init(allocator)) };
+    defer for (&hints.lists) |*list| list.deinit();
+    for (doc.strings.items) |str| {
+        if (hints.active == 0) break;
+        try hints.visit("string", str.value, str.address);
+    }
+    for (doc.imports.items) |imp| {
+        if (hints.active == 0) break;
+        try hints.visit("import", imp.name, imp.address);
+    }
+    var sym_it = db.symbols.iterator();
+    while (sym_it.next()) |symbol| {
+        if (hints.active == 0) break;
+        try hints.visit("symbol", symbol.value_ptr.*, symbol.key_ptr.*);
+    }
+    var proc_it = db.procedures.iterator();
+    while (proc_it.next()) |proc| {
+        if (hints.active == 0) break;
+        try hints.visit("procedure", proc.value_ptr.name orelse continue, proc.key_ptr.*);
+    }
     try w.writeAll(",\"subsystem_hints\":[");
     var first_hint = true;
-    for (specs) |spec| {
-        var evidence = try collectSubsystemEvidence(allocator, doc, db, spec);
-        defer evidence.deinit();
+    for (specs, hints.lists) |spec, evidence| {
         if (evidence.items.len == 0) continue;
 
         if (!first_hint) try w.writeByte(',');
@@ -14292,6 +14370,25 @@ fn emitSubsystemHints(
         try w.writeAll(",\"max_results\":20}}}");
     }
     try w.writeAll("]");
+}
+
+/// Keep the best twenty items in display order. Equal keys retain input
+/// order. A rejected item costs a single comparison once the list is full.
+fn RankedTwenty(comptime T: type) type {
+    return struct {
+        list: [20]T = undefined,
+        len: usize = 0,
+
+        fn add(self: *@This(), value: T) void {
+            var i = self.len;
+            if (i == self.list.len) {
+                if (!value.better(self.list[i - 1])) return;
+                i -= 1;
+            } else self.len += 1;
+            while (i != 0 and value.better(self.list[i - 1])) : (i -= 1) self.list[i] = self.list[i - 1];
+            self.list[i] = value;
+        }
+    };
 }
 
 /// v7.12.1 W1: doc-level context summary prepended to mode=frontier responses
@@ -14328,55 +14425,37 @@ fn emitFrontierEnvelopePrefix(
     const StrEntry = struct {
         addr: u64,
         value: []const u8,
-        length: u32,
         refs: usize,
-    };
 
-    const alloc = db.allocator;
-
-    var str_list = std.array_list.Managed(StrEntry).init(alloc);
-    defer str_list.deinit();
-    for (doc.strings.items) |s| {
-        if (s.length < 4) continue;
-        if (rfIsPurePunctuation(s.value)) continue;
-        const refs = db.xrefs.getRefsTo(s.address);
-        if (refs.len == 0) {
-            // Also try the page-aligned address (ARM64 adrp+add lands at page).
-            const page_addr = s.address & ~@as(u64, 0xFFF);
-            if (page_addr != s.address) {
-                const page_refs = db.xrefs.getRefsTo(page_addr);
-                if (page_refs.len == 0) continue;
-                str_list.append(.{
-                    .addr = s.address,
-                    .value = s.value,
-                    .length = s.length,
-                    .refs = page_refs.len,
-                }) catch continue;
-                continue;
-            }
-            continue;
-        }
-        str_list.append(.{
-            .addr = s.address,
-            .value = s.value,
-            .length = s.length,
-            .refs = refs.len,
-        }) catch continue;
-    }
-
-    const StrSort = struct {
-        fn lt(_: void, a: StrEntry, b: StrEntry) bool {
+        fn better(a: @This(), b: @This()) bool {
             if (a.refs != b.refs) return a.refs > b.refs;
             return a.addr < b.addr;
         }
     };
-    std.mem.sort(StrEntry, str_list.items, {}, StrSort.lt);
+
+    const alloc = db.allocator;
+    var str_list: RankedTwenty(StrEntry) = .{};
+    var last_page: ?u64 = null;
+    var page_refs: usize = 0;
+    for (doc.strings.items) |str| {
+        if (str.length < 4 or rfIsPurePunctuation(str.value)) continue;
+        var count = db.xrefs.getRefsTo(str.address).len;
+        if (count == 0) {
+            const page = str.address & ~@as(u64, 0xfff);
+            if (page == str.address) continue;
+            if (page != last_page) {
+                last_page = page;
+                page_refs = db.xrefs.getRefsTo(page).len;
+            }
+            count = page_refs;
+        }
+        if (count != 0) str_list.add(.{ .addr = str.address, .value = str.value, .refs = count });
+    }
 
     try w.writeAll(",\"top_strings\":[");
     {
         var emitted: usize = 0;
-        for (str_list.items) |se| {
-            if (emitted >= 20) break;
+        for (str_list.list[0..str_list.len]) |se| {
             if (emitted > 0) try w.writeByte(',');
             try w.writeAll("{\"address\":");
             try json.writeAddress(w, applyRebaseDelta(se.addr, delta));
@@ -14394,34 +14473,26 @@ fn emitFrontierEnvelopePrefix(
         name: []const u8,
         library: ?[]const u8,
         refs: usize,
-    };
 
-    var imp_list = std.array_list.Managed(ImpEntry).init(alloc);
-    defer imp_list.deinit();
-    for (doc.imports.items) |imp| {
-        if (rfIsUbiquitousImport(imp.name)) continue;
-        const stub_addr: u64 = imp.stub_address orelse 0;
-        const refs = countImportXrefs(db, imp.name, stub_addr);
-        if (refs == 0) continue;
-        imp_list.append(.{
-            .name = imp.name,
-            .library = imp.library,
-            .refs = refs,
-        }) catch continue;
-    }
-    const ImpSort = struct {
-        fn lt(_: void, a: ImpEntry, b: ImpEntry) bool {
+        fn better(a: @This(), b: @This()) bool {
             if (a.refs != b.refs) return a.refs > b.refs;
             return std.mem.lessThan(u8, a.name, b.name);
         }
     };
-    std.mem.sort(ImpEntry, imp_list.items, {}, ImpSort.lt);
+
+    var imp_list: RankedTwenty(ImpEntry) = .{};
+    var counter = try buildImportXrefCounter(alloc, db, doc.imports.items);
+    defer counter.deinit();
+    for (doc.imports.items) |imp| {
+        if (rfIsUbiquitousImport(imp.name)) continue;
+        const refs = counter.count(imp);
+        if (refs != 0) imp_list.add(.{ .name = imp.name, .library = imp.library, .refs = refs });
+    }
 
     try w.writeAll(",\"top_imports\":[");
     {
         var emitted: usize = 0;
-        for (imp_list.items) |ie| {
-            if (emitted >= 20) break;
+        for (imp_list.list[0..imp_list.len]) |ie| {
             if (emitted > 0) try w.writeByte(',');
             try w.writeAll("{\"name\":");
             try json.writeJsonString(w, ie.name);
@@ -14454,7 +14525,7 @@ fn emitFrontierEnvelopePrefix(
         });
         if (seg.length > 0 and seg.file_offset + seg.length <= doc.data.len) {
             const seg_data = doc.data[seg.file_offset .. seg.file_offset + seg.length];
-            const ent = computeSectionEntropy(seg_data);
+            const ent = sectionStats(seg_data).entropy;
             try w.print(",\"entropy\":{d:.2}", .{ent});
         }
         try w.writeByte('}');
@@ -14469,7 +14540,7 @@ fn emitFrontierEnvelopePrefix(
 /// Format: {"success":true,"results":[{"input":"<n>","success":true,"result":<JSON>,"error":null,"metadata":{...}}],"summary":{...}}
 fn extractInnerResult(wrapped: []const u8) ?[]const u8 {
     const marker = "\"result\":";
-    const start = std.mem.indexOf(u8, wrapped, marker) orelse return null;
+    const start = std.mem.find(u8, wrapped, marker) orelse return null;
     const value_start = start + marker.len;
     if (value_start >= wrapped.len) return null;
 
@@ -14507,29 +14578,86 @@ fn extractInnerResult(wrapped: []const u8) ?[]const u8 {
     return null;
 }
 
-fn handleGetBinaryContext(ctx: ToolContext, params: std.json.Value) ToolError!ToolResult {
-    const start_ts = timestampMs(ctx.io);
+fn contextRevision(entry: *DocumentEntry) ContextCache.Revision {
+    // Follow the parent-before-view locking order used by annotate.
+    const primary = resolveEffectiveDb(entry).db;
+    primary.rw_lock.lockSharedUncancelable(primary.io);
+    defer primary.rw_lock.unlockShared(primary.io);
+    if (primary != &entry.db) entry.db.rw_lock.lockSharedUncancelable(entry.db.io);
+    defer if (primary != &entry.db) entry.db.rw_lock.unlockShared(entry.db.io);
+    return .{ .parent = primary.getSnapshotId(), .view = entry.db.getSnapshotId() };
+}
 
-    const doc_id: u64 = resolveDocId(ctx, params) orelse {
-        return docNotFoundErrorFull(ctx, "get_binary_context", params);
+fn cachedContext(ctx: ToolContext, method: []const u8, params: std.json.Value) ToolError!ToolResult {
+    const start = timestampMs(ctx.io);
+    const doc_id = resolveDocId(ctx, params) orelse return docNotFoundErrorFull(ctx, method, params);
+    const entry = ctx.store.get(doc_id) orelse {
+        if (try pendingResponse(ctx, method, doc_id)) |r| return r;
+        // An asynchronous load may have finished between these two lookups.
+        return if (ctx.store.get(doc_id)) |ready| contextForEntry(ctx, method, params, ready, start) else docNotFoundError(ctx, method);
     };
-    const entry = ctx.store.get(doc_id) orelse return docNotFoundError(ctx, "get_binary_context");
+    return contextForEntry(ctx, method, params, entry, start);
+}
+
+fn contextForEntry(ctx: ToolContext, method: []const u8, params: std.json.Value, entry: *DocumentEntry, start: i64) ToolError!ToolResult {
+    const a = ctx.store.allocator;
+    const mode: ?BinCtxMode = if (eql(method, "get_binary_context")) resolveContextMode(params, entry.image()) else null;
+    const key = ContextCache.requestKey(a, method, params, if (mode) |m| @tagName(m) else null) catch null;
+    defer if (key) |k| a.free(k);
+    const revision = contextRevision(entry);
+    if (key) |k| {
+        if (entry.context_cache.lookup(ctx.io, a, k, revision)) |hit| {
+            defer a.free(hit.payload);
+            return .{
+                .json_response = json.successResponseCached(ctx.allocator, method, hit.payload, timestampMs(ctx.io) - start) catch return ToolError.OutOfMemory,
+                .meta_max_chars = hit.limit,
+            };
+        }
+    }
+
+    // All sorting, scoring and serialization scratch is short lived. Only the
+    // returned envelope and a bounded copy of the result can survive the call.
+    var scratch = std.heap.ArenaAllocator.init(ctx.store.allocator);
+    defer scratch.deinit();
+    var work = ctx;
+    work.allocator = scratch.allocator();
+    var result = if (mode) |chosen|
+        try handleGetBinaryContext(work, params, entry, chosen)
+    else
+        try handleGetRemakeFrontier(work, params, entry);
+    // Leave room for the cache flag and a different elapsed time on a hit.
+    if (key != null and !result.is_error and result.json_response.len +| 40 <= (result.meta_max_chars orelse max_response_chars) and
+        std.mem.find(u8, result.json_response, "\"time_aborted\":true") == null and std.meta.eql(revision, contextRevision(entry)))
+    {
+        if (extractInnerResult(result.json_response)) |payload| {
+            entry.context_cache.remember(ctx.io, ctx.store.allocator, key.?, revision, .{ .payload = payload, .limit = result.meta_max_chars });
+        }
+    }
+    result.json_response = ctx.allocator.dupe(u8, result.json_response) catch return ToolError.OutOfMemory;
+    return result;
+}
+
+fn resolveContextMode(params: std.json.Value, image_doc: *const types.Document) BinCtxMode {
+    const requested = getString(params, "mode") orelse "auto";
+    if (std.ascii.eqlIgnoreCase(requested, "full")) return .full;
+    if (std.ascii.eqlIgnoreCase(requested, "frontier")) return .frontier;
+    if (std.ascii.eqlIgnoreCase(requested, "manifest")) return .manifest;
+    return pickBinaryContextMode(image_doc);
+}
+
+fn handleGetBinaryContext(ctx: ToolContext, params: std.json.Value, entry: *DocumentEntry, chosen: BinCtxMode) ToolError!ToolResult {
+    const start_ts = timestampMs(ctx.io);
+    const doc_id = entry.doc.id;
     const eff = resolveEffectiveDb(entry);
+    // A view owns its ID and display name. Its arrays and unadjusted entry
+    // point always belong to the parent. Apply the view delta exactly once.
+    const image_doc = &eff.entry.doc;
 
     // v7.12 W4: default max_chars sized so caffeinate (the headline binary)
     // returns full disasm in one call without tripping truncation.
     const max_chars_raw: i64 = getInt(params, "max_chars") orelse 80_000;
     const max_chars: usize = @intCast(@min(@max(max_chars_raw, 1000), 200_000));
     const include_bytes = getBool(params, "include_bytes") orelse false;
-
-    const requested_mode_str = getString(params, "mode") orelse "auto";
-    const chosen: BinCtxMode = blk: {
-        if (std.ascii.eqlIgnoreCase(requested_mode_str, "full")) break :blk .full;
-        if (std.ascii.eqlIgnoreCase(requested_mode_str, "frontier")) break :blk .frontier;
-        if (std.ascii.eqlIgnoreCase(requested_mode_str, "manifest")) break :blk .manifest;
-        // auto
-        break :blk pickBinaryContextMode(&entry.doc);
-    };
 
     // Mode=frontier: delegate straight through. Same params; the handler
     // already accepts seeds/patterns/visited/max_candidates/max_batch.
@@ -14549,7 +14677,7 @@ fn handleGetBinaryContext(ctx: ToolContext, params: std.json.Value) ToolError!To
         // (drop its outer success/results/summary wrapping), build the
         // composite { strategy, doc_summary..., frontier:<inner_result> }, and
         // wrap that composite via json.successResponse like the other modes.
-        const inner = handleGetRemakeFrontier(ctx, params) catch |err| return err;
+        const inner = try handleGetRemakeFrontier(ctx, params, entry);
         const inner_result = extractInnerResult(inner.json_response) orelse {
             // Fallback: pass through unchanged so we never silently drop the
             // frontier output when the wrapper format drifts.
@@ -14568,7 +14696,7 @@ fn handleGetBinaryContext(ctx: ToolContext, params: std.json.Value) ToolError!To
         // here AFTER it returned to avoid relying on recursive shared locking
         // semantics across pthread/Default RwLock impls.
         eff.db.rw_lock.lockSharedUncancelable(eff.db.io);
-        emitFrontierEnvelopePrefix(composite_w, &entry.doc, eff.db, eff.delta) catch {
+        emitFrontierEnvelopePrefix(composite_w, image_doc, eff.db, eff.delta) catch {
             eff.db.rw_lock.unlockShared(eff.db.io);
             return ToolError.OutOfMemory;
         };
@@ -14589,9 +14717,9 @@ fn handleGetBinaryContext(ctx: ToolContext, params: std.json.Value) ToolError!To
     defer if (automatic_cfg) |payload| ctx.allocator.free(payload);
     var automatic_cfg_address: ?u64 = null;
     var automatic_cfg_bytes: u64 = 0;
-    const automatic_execution = eff.entry.doc.arch == .arm64 and eff.delta == 0;
+    const automatic_execution = image_doc.arch == .arm64 and eff.delta == 0;
     var executable_bytes: u64 = 0;
-    for (entry.doc.segments) |seg| {
+    for (image_doc.segments) |seg| {
         if (!seg.permissions.execute) continue;
         if (seg.sections.len == 0) {
             executable_bytes +|= seg.length;
@@ -14601,8 +14729,8 @@ fn handleGetBinaryContext(ctx: ToolContext, params: std.json.Value) ToolError!To
             }
         }
     }
-    if (chosen == .full and entry.doc.procedures.items.len == 1 and executable_bytes <= 512) {
-        const p = entry.doc.procedures.items[0];
+    if (chosen == .full and image_doc.procedures.items.len == 1 and executable_bytes <= 512) {
+        const p = image_doc.procedures.items[0];
         if (p.size > 0 and p.size <= 512) {
             const addr = applyRebaseDelta(p.entry, eff.delta);
             automatic_cfg_address = addr;
@@ -14643,17 +14771,17 @@ fn handleGetBinaryContext(ctx: ToolContext, params: std.json.Value) ToolError!To
     w.writeAll(",\"doc_id\":") catch {};
     w.print("{d}", .{doc_id}) catch {};
     w.writeAll(",\"name\":") catch {};
-    json.writeJsonString(w, std.fs.path.basename(entry.doc.path)) catch {};
+    json.writeJsonString(w, std.Io.Dir.path.basename(entry.doc.path)) catch {};
     w.writeAll(",\"format\":") catch {};
-    json.writeJsonString(w, entry.doc.format.toString()) catch {};
+    json.writeJsonString(w, image_doc.format.toString()) catch {};
     w.writeAll(",\"arch\":") catch {};
-    json.writeJsonString(w, entry.doc.arch.toString()) catch {};
-    w.print(",\"file_size\":{d},\"entry_point\":", .{entry.doc.data.len}) catch {};
-    json.writeAddress(w, applyRebaseDelta(entry.doc.entry_point, eff.delta)) catch {};
+    json.writeJsonString(w, image_doc.arch.toString()) catch {};
+    w.print(",\"file_size\":{d},\"entry_point\":", .{image_doc.data.len}) catch {};
+    json.writeAddress(w, applyRebaseDelta(image_doc.entry_point, eff.delta)) catch {};
     w.print(",\"procedure_count\":{d},\"string_count\":{d},\"import_count\":{d}", .{
-        entry.doc.procedures.items.len,
-        entry.doc.strings.items.len,
-        entry.doc.imports.items.len,
+        image_doc.procedures.items.len,
+        image_doc.strings.items.len,
+        image_doc.imports.items.len,
     }) catch {};
     if (automatic_cfg_address) |addr| {
         if (automatic_cfg != null and rb.written().len + automatic_cfg.?.len + reconstruction_workflow.len + execution_rows_note.len + 1024 < max_chars) {
@@ -14674,15 +14802,15 @@ fn handleGetBinaryContext(ctx: ToolContext, params: std.json.Value) ToolError!To
             try w.writeAll(",\"include_disassembly\":true,\"max_blocks\":128}}}");
         }
     }
-    if (entry.doc.note) |n| {
+    if (image_doc.note) |n| {
         w.writeAll(",\"note\":") catch {};
         json.writeJsonString(w, n) catch {};
     }
-    emitSubsystemHints(w, ctx.allocator, &entry.doc, eff.db, eff.delta) catch return ToolError.OutOfMemory;
+    emitSubsystemHints(w, ctx.allocator, image_doc, eff.db, eff.delta) catch return ToolError.OutOfMemory;
 
     // ---- Segments + sections (both modes — manifest skips entropy) ----
     w.writeAll(",\"segments\":[") catch {};
-    for (entry.doc.segments, 0..) |seg, si| {
+    for (image_doc.segments, 0..) |seg, si| {
         if (si > 0) w.writeByte(',') catch {};
         w.writeAll("{\"name\":") catch {};
         json.writeJsonString(w, seg.name) catch {};
@@ -14705,14 +14833,11 @@ fn handleGetBinaryContext(ctx: ToolContext, params: std.json.Value) ToolError!To
             // Entropy + zero-padding accounting (full mode only).
             if (chosen == .full and sec.length > 0 and !sec.is_zerofill) {
                 const sec_end = sec.file_offset + sec.length;
-                if (sec_end <= entry.doc.data.len) {
-                    const sec_data = entry.doc.data[sec.file_offset..sec_end];
-                    const ent = computeSectionEntropy(sec_data);
-                    w.print(",\"entropy\":{d:.2}", .{ent}) catch {};
-                    var zero_count: usize = 0;
-                    for (sec_data) |b| if (b == 0) {
-                        zero_count += 1;
-                    };
+                if (sec_end <= image_doc.data.len) {
+                    const sec_data = image_doc.data[sec.file_offset..sec_end];
+                    const stats = sectionStats(sec_data);
+                    w.print(",\"entropy\":{d:.2}", .{stats.entropy}) catch {};
+                    const zero_count = stats.zeros;
                     if (zero_count * 10 > sec_data.len * 9) {
                         // Report zero density without assuming padding or omission.
                         w.print(",\"zero_byte_count\":{d}", .{zero_count}) catch {};
@@ -14730,7 +14855,7 @@ fn handleGetBinaryContext(ctx: ToolContext, params: std.json.Value) ToolError!To
         // Imports grouped by library, capability category counts, embedded
         // resources, and suggested seeds — no bytes / no disasm.
         var lib_counts = std.StringHashMap(u32).init(ctx.allocator);
-        for (entry.doc.imports.items) |imp| {
+        for (image_doc.imports.items) |imp| {
             const lib = imp.library orelse "<unknown>";
             const gop = lib_counts.getOrPut(lib) catch continue;
             if (!gop.found_existing) gop.value_ptr.* = 0;
@@ -14750,7 +14875,7 @@ fn handleGetBinaryContext(ctx: ToolContext, params: std.json.Value) ToolError!To
 
         // Capability counts: scan strings, bucket by category.
         var cap_counts = std.StringHashMap(u32).init(ctx.allocator);
-        for (entry.doc.strings.items) |s| {
+        for (image_doc.strings.items) |s| {
             var cats: [MAX_CAP_CATS][]const u8 = undefined;
             const n = categorizeCapability(s.value, &cats);
             for (cats[0..n]) |c| {
@@ -14839,8 +14964,8 @@ fn handleGetBinaryContext(ctx: ToolContext, params: std.json.Value) ToolError!To
 
     // ---- Mode=full: complete strings as contiguous blocks ----
     {
-        const all_strings = entry.doc.strings.items;
-        const blocks = groupContiguousStrings(ctx.allocator, &entry.doc, all_strings, eff.delta, 16) catch &[_]StringBlock{};
+        const all_strings = image_doc.strings.items;
+        const blocks = groupContiguousStrings(ctx.allocator, image_doc, all_strings, eff.delta, 16) catch &[_]StringBlock{};
         w.writeAll(",\"string_blocks\":[") catch {};
         var first_blk = true;
         for (blocks) |blk| {
@@ -14864,8 +14989,10 @@ fn handleGetBinaryContext(ctx: ToolContext, params: std.json.Value) ToolError!To
 
     // ---- Complete imports list ----
     {
+        var counter = try buildImportXrefCounter(ctx.allocator, eff.db, image_doc.imports.items);
+        defer counter.deinit();
         w.writeAll(",\"imports\":[") catch {};
-        for (entry.doc.imports.items, 0..) |imp, i| {
+        for (image_doc.imports.items, 0..) |imp, i| {
             if (i > 0) w.writeByte(',') catch {};
             w.writeAll("{\"address\":") catch {};
             json.writeAddress(w, applyRebaseDelta(imp.address, eff.delta)) catch {};
@@ -14875,8 +15002,7 @@ fn handleGetBinaryContext(ctx: ToolContext, params: std.json.Value) ToolError!To
                 w.writeAll(",\"library\":") catch {};
                 json.writeJsonString(w, lib) catch {};
             }
-            const stub = imp.stub_address orelse 0;
-            const xc = countImportXrefs(eff.db, imp.name, stub);
+            const xc = counter.count(imp);
             w.print(",\"xref_count\":{d}}}", .{xc}) catch {};
         }
         w.writeAll("]") catch {};
@@ -14906,7 +15032,7 @@ fn handleGetBinaryContext(ctx: ToolContext, params: std.json.Value) ToolError!To
     // ---- Full disasm of __text when total exec bytes <= 32 KiB ----
     {
         var total_exec_bytes: u64 = 0;
-        for (entry.doc.segments) |seg| {
+        for (image_doc.segments) |seg| {
             if (!seg.permissions.execute) continue;
             for (seg.sections) |sec| {
                 if (sec.isCode()) total_exec_bytes += sec.length;
@@ -14919,7 +15045,7 @@ fn handleGetBinaryContext(ctx: ToolContext, params: std.json.Value) ToolError!To
             if (automatic_cfg != null and automatic_cfg_bytes < total_exec_bytes) {
                 try w.print(",\"executable_coverage\":{{\"status\":\"bytes_outside_recovered_cfg\",\"recovered_cfg_bytes\":{d},\"executable_bytes\":{d},\"note\":\"CFG recovery does not cover all executable bytes; these calls expose complete executable ranges including unvisited or undecoded tails. No effects or edges are inferred for uncovered bytes.\",\"range_calls\":[", .{ automatic_cfg_bytes, total_exec_bytes });
                 var first_range = true;
-                for (entry.doc.segments) |seg| {
+                for (image_doc.segments) |seg| {
                     if (!seg.permissions.execute) continue;
                     if (seg.sections.len == 0) {
                         if (!first_range) try w.writeByte(',');
@@ -14941,7 +15067,7 @@ fn handleGetBinaryContext(ctx: ToolContext, params: std.json.Value) ToolError!To
         } else if (total_exec_bytes <= disasm_cap) {
             w.writeAll(",\"disasm\":[") catch {};
             var first_inst = true;
-            for (entry.doc.segments) |seg| {
+            for (image_doc.segments) |seg| {
                 if (!seg.permissions.execute) continue;
                 for (seg.sections) |sec| {
                     if (!sec.isCode()) continue;
@@ -14964,31 +15090,31 @@ fn handleGetBinaryContext(ctx: ToolContext, params: std.json.Value) ToolError!To
                             addr += inst.size;
                         } else {
                             // No cached instruction — best-effort decode.
-                            const min_size: usize = if (entry.doc.arch == .arm32) 2 else if (entry.doc.arch == .x86_64 or entry.doc.arch == .x86) 1 else 4;
+                            const min_size: usize = if (image_doc.arch == .arm32) 2 else if (image_doc.arch == .x86_64 or image_doc.arch == .x86) 1 else 4;
                             const file_off = sec.file_offset + (addr - sec.start);
-                            if (file_off + min_size > entry.doc.data.len) break;
+                            if (file_off + min_size > image_doc.data.len) break;
                             // Decode via arch decoder.
                             var mnem: []const u8 = "?";
                             var ops_buf: [128]u8 = undefined;
                             var ops_len: u8 = 0;
                             var inst_size: u8 = @intCast(min_size);
-                            switch (entry.doc.arch) {
+                            switch (image_doc.arch) {
                                 .arm64 => {
-                                    const d = arm64.decode(entry.doc.data[file_off..], addr);
+                                    const d = arm64.decode(image_doc.data[file_off..], addr);
                                     mnem = d.mnemonic;
                                     @memcpy(ops_buf[0..d.operands_len], d.operands[0..d.operands_len]);
                                     ops_len = d.operands_len;
                                     inst_size = d.length;
                                 },
                                 .arm32 => {
-                                    const d = arm32.decode(entry.doc.data[file_off..], addr);
+                                    const d = arm32.decode(image_doc.data[file_off..], addr);
                                     mnem = d.mnemonic;
                                     @memcpy(ops_buf[0..d.operands_len], d.operands[0..d.operands_len]);
                                     ops_len = d.operands_len;
                                     inst_size = d.length;
                                 },
                                 .mips32 => {
-                                    const d = mips32.decode(entry.doc.data[file_off..], addr);
+                                    const d = mips32.decode(image_doc.data[file_off..], addr);
                                     mnem = d.mnemonic;
                                     @memcpy(ops_buf[0..d.operands_len], d.operands[0..d.operands_len]);
                                     ops_len = d.operands_len;
@@ -14996,7 +15122,7 @@ fn handleGetBinaryContext(ctx: ToolContext, params: std.json.Value) ToolError!To
                                 },
                                 .x86_64, .x86 => {
                                     const x86 = @import("arch/x86_64.zig");
-                                    const d = if (entry.doc.arch == .x86) x86.decode32(entry.doc.data[file_off..], addr) else x86.decode(entry.doc.data[file_off..], addr);
+                                    const d = if (image_doc.arch == .x86) x86.decode32(image_doc.data[file_off..], addr) else x86.decode(image_doc.data[file_off..], addr);
                                     if (x86DecodeGap(d.mnemonic)) break;
                                     mnem = d.mnemonic;
                                     @memcpy(ops_buf[0..d.operands_len], d.operands[0..d.operands_len]);
@@ -15035,10 +15161,10 @@ fn handleGetBinaryContext(ctx: ToolContext, params: std.json.Value) ToolError!To
         var byte_sections: usize = 0;
         var omitted_sections: usize = 0;
         var bytes_partial = false;
-        for (entry.doc.segments) |seg| {
+        for (image_doc.segments) |seg| {
             for (seg.sections) |sec| {
                 if (sec.is_zerofill or sec.length == 0) continue;
-                if (sec.file_offset > entry.doc.data.len or sec.length > entry.doc.data.len - sec.file_offset or byte_sections >= 32) {
+                if (sec.file_offset > image_doc.data.len or sec.length > image_doc.data.len - sec.file_offset or byte_sections >= 32) {
                     omitted_sections += 1;
                     bytes_partial = true;
                     continue;
@@ -15055,7 +15181,7 @@ fn handleGetBinaryContext(ctx: ToolContext, params: std.json.Value) ToolError!To
                 const out_start = applyRebaseDelta(sec.start, eff.delta);
                 json.writeAddress(w, out_start) catch {};
                 w.print(",\"file_offset\":{d},\"section_length\":{d},\"returned_length\":{d},\"partial\":{},\"hex\":\"", .{ sec.file_offset, sec.length, count, partial }) catch {};
-                const data_slice = entry.doc.data[sec.file_offset..][0..count];
+                const data_slice = image_doc.data[sec.file_offset..][0..count];
                 var i: usize = 0;
                 while (i < data_slice.len) {
                     if (data_slice[i] == 0) {
@@ -15193,10 +15319,10 @@ fn handleGetSemanticSlice(ctx: ToolContext, params: std.json.Value) ToolError!To
     const scope_str = getString(params, "scope") orelse "function";
     const is_cluster = std.ascii.eqlIgnoreCase(scope_str, "cluster");
 
-    const radius: u32 = if (getInt(params, "radius")) |r| @intCast(@max(r, 0)) else if (is_pack or is_remake) 1 else 1;
-    const max_nodes: u32 = if (getInt(params, "max_nodes")) |m| @intCast(@max(m, 1)) else if (is_pack or is_remake) 200 else 50;
+    const radius: u32 = if (getInt(params, "radius")) |r| clampArg(u32, r, 0) else if (is_pack or is_remake) 1 else 1;
+    const max_nodes: u32 = if (getInt(params, "max_nodes")) |m| clampArg(u32, m, 1) else if (is_pack or is_remake) 200 else 50;
     const include_names = getBool(params, "include_names") orelse true;
-    const max_cluster_param: u32 = if (getInt(params, "max_cluster")) |m| @intCast(@max(m, 1)) else 30;
+    const max_cluster_param: u32 = if (getInt(params, "max_cluster")) |m| clampArg(u32, m, 1) else 30;
 
     // Parse kinds filter bitmask (0 = all kinds)
     var kinds_mask: u8 = 0;
@@ -15555,7 +15681,7 @@ fn buildContextPack(
         }
 
         // Also resolve callees via call_index (catches stubs that xref scan misses)
-        const callees = ensureCalleesCached(eff.entry, eff.db, fi.proc.entry, ctx.allocator);
+        const callees = try ensureCalleesCached(eff.entry, eff.db, fi.proc.entry);
         for (callees) |callee_addr| {
             if (imp_refs.items.len >= 50) break;
             if (eff.db.getSymbolName(callee_addr)) |sym_name| {
@@ -15607,7 +15733,7 @@ fn buildContextPack(
 
     tw.writeAll("=== CONTEXT PACK ===\n") catch {};
     tw.print("Binary: {s} | Arch: {s} | Scope: {d} function(s)", .{
-        std.fs.path.basename(eff.entry.doc.path),
+        std.Io.Dir.path.basename(eff.entry.doc.path),
         eff.entry.doc.arch.toString(),
         funcs.items.len,
     }) catch {};
@@ -16059,8 +16185,8 @@ fn handleGetHardeningReport(ctx: ToolContext, params: std.json.Value) ToolError!
     var has_canaries = false;
     var has_fortify = false;
     for (doc.imports.items) |imp| {
-        if (std.mem.indexOf(u8, imp.name, "__stack_chk_fail") != null or
-            std.mem.indexOf(u8, imp.name, "__stack_chk_guard") != null)
+        if (std.mem.find(u8, imp.name, "__stack_chk_fail") != null or
+            std.mem.find(u8, imp.name, "__stack_chk_guard") != null)
         {
             has_canaries = true;
         }
@@ -16115,6 +16241,70 @@ fn handleGetHardeningReport(ctx: ToolContext, params: std.json.Value) ToolError!
 // Tests — Rust symbol demangling
 // ============================================================================
 
+test "demanglers survive digit runs that overflow usize" {
+    // Real trigger: /usr/lib/dyld 0x86b88. `Lm18446744073709551615E` is the std::span
+    // dynamic_extent template literal; the 20-digit run was read as a name length, wrapped, and
+    // sent a huge slice into memcpy (SIGBUS/SIGSEGV in the shipped ReleaseSmall build).
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const nines_arr: [40]u8 = @splat('9');
+    const nines: []const u8 = &nines_arr;
+    const parts = [_][3][]const u8{
+        .{ "__ZNK6mach_o50PointerFormat_DYLD_CHAINED_PTR_ARM64E_SHARED_CACHE15parseChainEntryEPKvPKNS_13MappedSegmentEyNSt3__14spanIKyLm18446744073709551615EEE", "", "" },
+        .{ "_ZSt", nines, "x" },
+        .{ "_ZN", nines, "abcE" },
+        .{ "_ZN3fooI", nines, "barEE" },
+        .{ "_ZNSt", nines, "vectorE" },
+        .{ "_ZN", "18446744073709551615", "hE" },
+        .{ "_ZN4core", nines, "17h0123456789abcdefE" },
+        .{ "_RNvC", nines, "foo" },
+        .{ "$s", nines, "ModuleCTypeV" },
+        .{ "_$s4main", nines, "x" },
+    };
+    var inputs: [parts.len][]const u8 = undefined;
+    for (parts, 0..) |p, i| inputs[i] = try std.mem.concat(a, u8, &p);
+    for (inputs) |name| {
+        _ = tryDemangleCpp(a, name);
+        _ = tryDemangleRust(a, name);
+        _ = tryDemangleSwift(a, name);
+    }
+    // The dyld symbol must still demangle to its real function name.
+    const dyld = tryDemangleCpp(a, inputs[0]) orelse return error.DemangleFailed;
+    try std.testing.expect(std.mem.indexOf(u8, dyld, "parseChainEntry") != null);
+}
+
+test "parseIntLenient rejects out-of-range numbers instead of wrapping" {
+    try std.testing.expectEqual(@as(?i64, null), parseIntLenient("99999999999999999999"));
+    try std.testing.expectEqual(@as(?i64, null), parseIntLenient("0x1ffffffffffffffff"));
+    try std.testing.expectEqual(@as(?i64, -1), parseIntLenient("0xffffffffffffffff"));
+    try std.testing.expectEqual(@as(?i64, 9223372036854775807), parseIntLenient("9223372036854775807"));
+    try std.testing.expectEqual(@as(?i64, -42), parseIntLenient("-42"));
+    try std.testing.expectEqual(@as(?i64, 0x1000), parseIntLenient("0x1_000"));
+}
+
+test "writers_of scanners wrap addresses instead of panicking near base 0" {
+    var out = std.array_list.Managed(types.SearchResult).init(std.testing.allocator);
+    defer {
+        for (out.items) |r| std.testing.allocator.free(r.match_text);
+        out.deinit();
+    }
+    // arm64 at segment base 0: `adrp x0, #-0x1000` (page -1) then `str x1, [x0, #8]`.
+    // The page is negative; it used to be @intCast to u64 (panic in safe builds).
+    const arm = [_]u8{ 0xE0, 0xFF, 0xFF, 0xF0, 0x01, 0x04, 0x00, 0xF9 };
+    try scanArm64Writers(&arm, 0, 0xFFFFFFFFFFFFF008, &out, 0, std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), out.items.len);
+    try std.testing.expectEqual(@as(u64, 4), out.items[0].address);
+    // MIPS32 at base 0: `lui $t0, 0` then `sw $t1, -4($t0)` -> 32-bit wrap to 0xFFFFFFFC.
+    const mips = [_]u8{ 0x00, 0x00, 0x08, 0x3C, 0xFC, 0xFF, 0x09, 0xAD };
+    try scanMipsWriters(&mips, 0, 0xFFFFFFFC, &out, 0, std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 2), out.items.len);
+    // x86_64 RIP-relative store just below base 0: `mov [rip-0x10], eax`.
+    const x86 = [_]u8{ 0x89, 0x05, 0xF0, 0xFF, 0xFF, 0xFF };
+    try scanX86_64Writers(&x86, 0, 0xFFFFFFFFFFFFFFF6, &out, 0, std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 3), out.items.len);
+}
+
 test "demangle Rust legacy" {
     const alloc = std.testing.allocator;
 
@@ -16167,9 +16357,9 @@ test "demangle C++ template with substitution refs (no empty slots)" {
     const mangled = "_ZNSt3__16chrono10time_pointINS0_12system_clockENS0_8durationIxNS_5ratioILl1ELl1000000000EEEEEED1Ev";
     if (tryDemangleCpp(alloc, mangled)) |r| {
         // No empty template arg slots
-        try std.testing.expect(std.mem.indexOf(u8, r, ",,") == null);
-        try std.testing.expect(std.mem.indexOf(u8, r, "<,") == null);
-        try std.testing.expect(std.mem.indexOf(u8, r, ", >") == null);
+        try std.testing.expect(std.mem.find(u8, r, ",,") == null);
+        try std.testing.expect(std.mem.find(u8, r, "<,") == null);
+        try std.testing.expect(std.mem.find(u8, r, ", >") == null);
     }
     // If demangler returned null, that's acceptable (the symbol uses features
     // we don't fully support yet) — but if it DID demangle, the output must
@@ -16181,6 +16371,7 @@ test {
     _ = @import("test_register_flow.zig");
     _ = @import("test_context_flow.zig");
     _ = @import("test_execution_view.zig");
+    _ = @import("test_performance.zig");
     _ = @import("test_branch_predicate.zig");
 }
 
@@ -16218,7 +16409,7 @@ test "load finalization OOM discards unpublished owned and borrowed documents" {
             const path = try t.allocator.dupe(u8, "finalize-oom");
             const entry = try t.allocator.create(DocumentEntry);
             entry.* = .{ .doc = types.Document.init(t.allocator, 1, path, viewed), .db = Database.init(t.allocator, t.io), .owns_data = owns_data };
-            finalizeRawDocument(t.allocator, &entry.doc, viewed, .arm64, 0x1000, 0x1000);
+            try finalizeRawDocument(t.allocator, &entry.doc, viewed, .arm64, 0x1000, 0x1000);
             if (merge_failure) {
                 entry.db.xrefs = xref_mod.XrefTracker.init(failing.allocator(), t.io);
             } else {
@@ -16251,9 +16442,7 @@ test "load options reject misplaced and unsupported overrides before loading" {
     const valid = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"options\":{\"arch\":\"arm64\",\"base\":4096,\"entry\":4100}}", .{});
     defer valid.deinit();
     try std.testing.expect(invalidLoadOptions(valid.value) == null);
-    var doc: types.Document = undefined;
-    var opts: types.LoadOptions = .{};
-    parseLoadOptions(valid.value, &doc, &opts);
+    const opts = optionsForLoad(valid.value);
     try std.testing.expectEqual(types.Arch.arm64, opts.arch.?);
     try std.testing.expectEqual(@as(u64, 4096), opts.base.?);
     try std.testing.expectEqual(@as(u64, 4100), opts.entry.?);

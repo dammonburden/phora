@@ -110,8 +110,8 @@ pub fn registerWidth(reg: []const u8) ?u8 {
     if (eqlI(reg, "wzr")) return 4;
     if (reg.len < 2) return null;
     const prefix = std.ascii.toLower(reg[0]);
-    if (std.mem.indexOfScalar(u8, "wxbhsdqv", prefix) != null and std.ascii.isDigit(reg[1])) {
-        const end = std.mem.indexOfScalar(u8, reg, '.') orelse reg.len;
+    if (std.mem.findScalar(u8, "wxbhsdqv", prefix) != null and std.ascii.isDigit(reg[1])) {
+        const end = std.mem.findScalar(u8, reg, '.') orelse reg.len;
         const n = std.fmt.parseInt(u8, reg[1..end], 10) catch return null;
         if (n > 31) return null;
         return switch (prefix) {
@@ -156,20 +156,20 @@ pub fn memoryOperandWidth(operand: []const u8) ?u8 {
         .{ .text = "dword ptr", .width = 4 },    .{ .text = "word ptr", .width = 2 },
         .{ .text = "byte ptr", .width = 1 },
     };
-    for (hints) |h| if (std.mem.indexOf(u8, operand, h.text) != null) return h.width;
+    for (hints) |h| if (std.mem.find(u8, operand, h.text) != null) return h.width;
     return null;
 }
 
 /// Evidence about a single memory transfer. Pair, writeback and partial MIPS
 /// transfers remain unknown rather than inventing a field width.
 pub fn memoryEvidence(mnemonic: []const u8, operands: []const u8) MemoryEvidence {
-    if (std.mem.indexOfScalar(u8, operands, '[') == null and
-        std.mem.indexOfScalar(u8, operands, '(') == null) return .{};
+    if (std.mem.findScalar(u8, operands, '[') == null and
+        std.mem.findScalar(u8, operands, '(') == null) return .{};
     if (eqlI(mnemonic, "ldp") or eqlI(mnemonic, "stp") or
-        std.mem.indexOfScalar(u8, operands, '!') != null or
-        (std.mem.indexOf(u8, operands, "],") != null and
-            (std.mem.indexOfScalar(u8, operands, ',') orelse operands.len) < (std.mem.indexOfScalar(u8, operands, '[') orelse 0))) return .{};
-    const first = std.mem.trim(u8, operands[0 .. std.mem.indexOfScalar(u8, operands, ',') orelse operands.len], " \t");
+        std.mem.findScalar(u8, operands, '!') != null or
+        (std.mem.find(u8, operands, "],") != null and
+            (std.mem.findScalar(u8, operands, ',') orelse operands.len) < (std.mem.findScalar(u8, operands, '[') orelse 0))) return .{};
+    const first = std.mem.trim(u8, operands[0 .. std.mem.findScalar(u8, operands, ',') orelse operands.len], " \t");
     const signed = eqlI(mnemonic, "ldrsb") or eqlI(mnemonic, "ldrsh") or eqlI(mnemonic, "ldrsw") or
         eqlI(mnemonic, "ldursb") or eqlI(mnemonic, "ldursh") or eqlI(mnemonic, "ldursw") or
         eqlI(mnemonic, "lb") or eqlI(mnemonic, "lh") or eqlI(mnemonic, "movsx") or eqlI(mnemonic, "movsxd");
@@ -193,7 +193,7 @@ pub fn memoryEvidence(mnemonic: []const u8, operands: []const u8) MemoryEvidence
         // Extending moves need the source width, not the wider destination.
         if (eqlI(mnemonic, "movzx") or eqlI(mnemonic, "movsx")) return .{};
         if (registerWidth(first)) |width| return .{ .width = width };
-        const comma = std.mem.lastIndexOfScalar(u8, operands, ',') orelse return .{};
+        const comma = std.mem.findScalarLast(u8, operands, ',') orelse return .{};
         return .{ .width = registerWidth(std.mem.trim(u8, operands[comma + 1 ..], " \t")) };
     }
     return .{};
@@ -204,7 +204,7 @@ pub fn hasVectorOrFpOperand(operands: []const u8) bool {
     while (tokens.next()) |tok| {
         if (tok.len < 2) continue;
         const c = std.ascii.toLower(tok[0]);
-        if (std.mem.indexOfScalar(u8, "vbhsdq", c) != null and std.ascii.isDigit(tok[1]) and registerWidth(tok) != null) return true;
+        if (std.mem.findScalar(u8, "vbhsdq", c) != null and std.ascii.isDigit(tok[1]) and registerWidth(tok) != null) return true;
         if (std.mem.startsWith(u8, tok, "xmm") or std.mem.startsWith(u8, tok, "ymm") or std.mem.startsWith(u8, tok, "zmm")) return true;
     }
     return false;
@@ -261,7 +261,7 @@ pub fn registerToVariable(reg: []const u8) []const u8 {
 /// Arguments: RDI, RSI, RDX, RCX, R8, R9. Return: RAX. Frame: RBP. Stack: RSP.
 pub fn x86_64RegisterToVariable(reg: []const u8) []const u8 {
     // Strip "qword ptr" / "dword ptr" / size prefixes if present
-    const r = if (std.mem.indexOf(u8, reg, "ptr")) |_| return reg else reg;
+    const r = if (std.mem.find(u8, reg, "ptr")) |_| return reg else reg;
 
     if (eqlI(r, "rdi") or eqlI(r, "edi") or eqlI(r, "di")) return "arg0";
     if (eqlI(r, "rsi") or eqlI(r, "esi") or eqlI(r, "si")) return "arg1";

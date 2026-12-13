@@ -255,6 +255,11 @@ pub const Document = struct {
     strings: std.array_list.Managed(String),
     imports: std.array_list.Managed(Import),
     annotations: std.array_list.Managed(Annotation),
+    /// Runtime matches depend only on immutable bytes and loader metadata.
+    /// A missing mask means the document has not completed analysis.
+    runtime_matches: ?u16 = null,
+    /// Only loader metadata and raw bytes are available on this document.
+    mapped_only: bool = false,
     /// Raw binary data.
     data: []const u8,
     /// MIPS $gp (global pointer) value: .data virtual address + 0x7FF0.
@@ -322,6 +327,8 @@ pub const Document = struct {
     }
 
     pub fn deinit(self: *Document) void {
+        self.procedures.allocator.free(self.needed_libs);
+        self.needed_libs = &.{};
         self.procedures.allocator.free(self.linker_function_starts);
         self.linker_function_starts = &.{};
         self.procedures.deinit();

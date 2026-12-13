@@ -146,7 +146,7 @@ const FmtBuf = struct {
         const remaining = 128 - @as(usize, self.pos);
         if (remaining == 0) return;
         const slice = self.buf[self.pos..128];
-        const result = std.fmt.bufPrint(slice, fmt, args) catch {
+        const result = std.mem.print(slice, fmt, args) catch {
             return;
         };
         self.pos += @intCast(result.len);
@@ -2702,7 +2702,7 @@ test "ADR and ADRP signed immediate boundaries preserve page scaling" {
                 const offset = signed * @as(i64, if (is_page) 4096 else 1);
                 const expected = base +% @as(u64, @bitCast(offset));
                 var operands: [64]u8 = undefined;
-                const expected_operands = try std.fmt.bufPrint(&operands, "x0, 0x{x}", .{expected});
+                const expected_operands = try std.mem.print(&operands, "x0, 0x{x}", .{expected});
                 try std.testing.expectEqualStrings(if (is_page) "adrp" else "adr", result.mnemonic);
                 try std.testing.expectEqualStrings(expected_operands, result.getOperands());
             }
@@ -2718,7 +2718,7 @@ test "signed load store immediates exhaust imm9 and scaled imm7" {
         std.mem.writeInt(u32, &raw, 0xf8000420 | (@as(u32, @intCast(immediate)) << 12), .little);
         const result = decode(&raw, 0x1000);
         var operands: [64]u8 = undefined;
-        const expected = try std.fmt.bufPrint(&operands, "x0, [x1], #{s}0x{x}", .{ if (signed < 0) "-" else "", @abs(signed) });
+        const expected = try std.mem.print(&operands, "x0, [x1], #{s}0x{x}", .{ if (signed < 0) "-" else "", @abs(signed) });
         try std.testing.expectEqualStrings("str", result.mnemonic);
         try std.testing.expectEqualStrings(expected, result.getOperands());
     }
@@ -2731,7 +2731,7 @@ test "signed load store immediates exhaust imm9 and scaled imm7" {
             std.mem.writeInt(u32, &raw, opcode | (@as(u32, @intCast(immediate)) << 15), .little);
             const result = decode(&raw, 0x1000);
             var operands: [64]u8 = undefined;
-            const expected = try std.fmt.bufPrint(&operands, "{s}0, {s}2, [x1], #{s}0x{x}", .{ if (wide) "x" else "w", if (wide) "x" else "w", if (offset < 0) "-" else "", @abs(offset) });
+            const expected = try std.mem.print(&operands, "{s}0, {s}2, [x1], #{s}0x{x}", .{ if (wide) "x" else "w", if (wide) "x" else "w", if (offset < 0) "-" else "", @abs(offset) });
             try std.testing.expectEqualStrings("stp", result.mnemonic);
             try std.testing.expectEqualStrings(expected, result.getOperands());
         }
@@ -2781,7 +2781,7 @@ test "evidence: logical immediates exhaust widths selectors rotations and reserv
                         if (expected) |mask| {
                             try std.testing.expectEqualStrings(names[opc], decoded.mnemonic);
                             var expected_buf: [80]u8 = undefined;
-                            const operands = try std.fmt.bufPrint(&expected_buf, "{s}3, {s}2, #0x{x}", .{ if (sf) "x" else "w", if (sf) "x" else "w", mask });
+                            const operands = try std.mem.print(&expected_buf, "{s}3, {s}2, #0x{x}", .{ if (sf) "x" else "w", if (sf) "x" else "w", mask });
                             try std.testing.expectEqualStrings(operands, decoded.getOperands());
                         } else {
                             try std.testing.expectEqualStrings("udf", decoded.mnemonic);
