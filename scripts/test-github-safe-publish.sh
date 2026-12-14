@@ -175,7 +175,7 @@ grep -F 'unverified' "$TEST_ROOT/default.log" >/dev/null || fail 'missing Zig wa
 for rel in .git .mcp.json .zig-cache zig-out benchmark-results benchmarks/results scripts/__pycache__ reports; do
   [ ! -e "$snapshot/$rel" ] || fail "local material leaked: $rel"
 done
-for rel in check-binary-size.sh check-native-src.sh bench-phora.py bench-throughput.py \
+for rel in check-binary-size.sh check-native-src.sh bench-phora.py bench-throughput.py test-bench-phora.py \
   github-safe-audit.sh github-safe-publish.sh test-github-safe-publish.sh; do
   [ -x "$snapshot/scripts/$rel" ] || fail "missing executable: $rel"
 done

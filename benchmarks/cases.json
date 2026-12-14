@@ -38,7 +38,7 @@
       "expected_clues": [
         "phora",
         "macho",
-        "arm64",
+        "\"arch\":",
         "get_binary_context",
         "tools/call",
         "save_project",
@@ -140,7 +140,7 @@
         }
       ],
       "expected_clues": [
-        "segments",
+        "sections",
         "__TEXT",
         "__DATA",
         "permissions"

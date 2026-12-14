@@ -40,6 +40,7 @@ REQUIRED_TOOL_NAMES = {
     "search",
     "annotate",
 }
+BUILTIN_CASES = {"phora-self-context", "system-ls-auto-context", "system-wc-manifest", "system-echo-segments"}
 STRICT_SELF_FORBIDDEN_RUNTIME_LABELS = {"asar", "cpython"}
 
 
@@ -186,7 +187,7 @@ class McpSession:
 def load_cases(path: pathlib.Path) -> dict[str, Any]:
     with path.open("r", encoding="utf-8") as f:
         data = json.load(f)
-    if data.get("schema_version") != 1 or not isinstance(data.get("cases"), list):
+    if data.get("schema_version") != 1 or not isinstance(data.get("cases"), list) or not data["cases"]:
         raise SystemExit(f"invalid benchmark case file: {path}")
     return data
 
@@ -200,6 +201,27 @@ def resolve_target(case: dict[str, Any], phora: pathlib.Path = DEFAULT_PHORA) ->
             target = ROOT / target
         if target.exists():
             return target
+    return None
+
+
+def macho_arch(target: pathlib.Path, options: dict[str, Any]) -> str | None:
+    """Read the target's CPU type independently of the Python host and MCP."""
+    cpus = {0x01000007: "x86_64", 0x0100000C: "arm64"}
+    with target.open("rb") as binary:
+        header = binary.read(8)
+        for order in ("little", "big"):
+            magic = int.from_bytes(header[:4], order)
+            value = int.from_bytes(header[4:], order)
+            if magic == 0xFEEDFACF:
+                return cpus.get(value)
+            if magic in (0xCAFEBABE, 0xCAFEBABF):
+                width = 20 if magic == 0xCAFEBABE else 32
+                slices = {cpus.get(int.from_bytes(binary.read(width)[:4], order)) for _ in range(min(value, 16))}
+                preferred = options.get("fat_arch") or options.get("arch")
+                preferred = preferred.lower() if isinstance(preferred, str) else None
+                for arch in (preferred, "arm64", "x86_64"):
+                    if arch and arch in slices:
+                        return arch
     return None
 
 
@@ -273,12 +295,13 @@ def tool_names_from_tools_list(resp: dict[str, Any]) -> list[str]:
 
 
 def parse_address(value: Any) -> int | None:
-    if isinstance(value, int):
+    if type(value) is int:
         return value if value >= 0 else None
     if isinstance(value, str):
         raw = value.strip()
         try:
-            return int(raw, 16) if raw.lower().startswith("0x") else int(raw, 10)
+            number = int(raw, 16) if raw.lower().startswith("0x") else int(raw, 10)
+            return number if number >= 0 else None
         except ValueError:
             return None
     return None
@@ -368,6 +391,7 @@ def run_case(
         "repeat": repeat_index,
         "target": str(target) if target else None,
         "skipped": target is None,
+        "strict": strict,
         "valid_json": True,
         "calls": [],
     }
@@ -395,6 +419,8 @@ def run_case(
 
         load_args = copy.deepcopy(case.get("load", {}).get("arguments", {}))
         load_args["path"] = str(target)
+        if case["id"] == "phora-self-context":
+            report["target_arch"] = macho_arch(target, load_args.get("options", {}))
         load_resp, load_ms = session.call_tool("load_binary", load_args)
         load_payload, load_evidence = extract_tool_payload(load_resp)
         report["load_ms"] = round(load_ms, 2)
@@ -427,19 +453,230 @@ def run_case(
     return report
 
 
+def compact_json(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def checked_rows(tool: str, raw: Any, strict: bool) -> list[Any]:
+    """Validate the wire response, ignoring stale report payloads and scores."""
+    if not isinstance(raw, dict) or "error" in raw or not isinstance(raw.get("result"), dict):
+        raise McpError(f"{tool} has a missing or failed JSON-RPC response")
+    result = raw["result"]
+    if result.get("isError", False) is not False:
+        raise McpError(f"{tool} reported an MCP tool error")
+
+    # Older servers can return text alone. Strict runs require both forms.
+    payload = result.get("structuredContent")
+    if strict and "structuredContent" not in result:
+        raise McpError(f"{tool} response missing structuredContent")
+    if strict or "content" in result:
+        content = result.get("content")
+        if not isinstance(content, list) or not content or not isinstance(content[0], dict):
+            raise McpError(f"{tool} response missing content[0]")
+        first = content[0]
+        if first.get("type") != "text" or not isinstance(first.get("text"), str):
+            raise McpError(f"{tool} response missing content[0].text")
+        try:
+            decoded = json.loads(first["text"])
+            if "structuredContent" in result and compact_json(decoded) != compact_json(payload):
+                raise McpError(f"{tool} text differs from structuredContent")
+            payload = decoded
+        except ValueError as exc:
+            raise McpError(f"{tool} response contains invalid JSON") from exc
+
+    # Paginated tools put their batch envelope inside a page of results.
+    if isinstance(payload, dict) and isinstance(payload.get("results"), dict):
+        if payload.get("success", True) is not True or payload.get("error") is not None or payload.get("truncated"):
+            raise McpError(f"{tool} returned a failed or truncated page")
+        payload = payload["results"]
+    if (not isinstance(payload, dict) or payload.get("success") is not True
+            or payload.get("error") is not None or payload.get("truncated")):
+        raise McpError(f"{tool} did not return a complete success")
+    rows = payload.get("results")
+    if not isinstance(rows, list) or not rows:
+        raise McpError(f"{tool} has no result rows")
+    summary = payload.get("summary")
+    expected = {"total": len(rows), "succeeded": len(rows), "failed": 0}
+    if not isinstance(summary, dict) or any(
+        type(summary.get(k)) is not int or summary[k] != v for k, v in expected.items()
+    ):
+        raise McpError(f"{tool} summary does not match {len(rows)} successful results")
+    for row in rows:
+        if (not isinstance(row, dict) or row.get("success") is not True
+                or row.get("error") is not None or row.get("result") is None):
+            raise McpError(f"{tool} returned a failed or missing result")
+    return [row["result"] for row in rows]
+
+
+def check_known_results(report: dict[str, Any], outputs: dict[str, list[Any]], strict: bool) -> None:
+    """Validate the specific queries in the shipped cases, without prescribing a custom case's answers."""
+    def single(tool: str) -> dict[str, Any]:
+        rows = outputs.get(tool, [])
+        if len(rows) != 1 or not isinstance(rows[0], dict):
+            raise McpError(f"{tool} expected one object")
+        return rows[0]
+
+    doc = single("load_binary")
+    entry = parse_address(doc.get("entry_point"))
+    stats = doc.get("stats")
+    if (not entry or not isinstance(stats, dict) or doc.get("path") != report.get("target")
+            or type(doc.get("doc_id")) is not int or not doc.get("arch") or not doc.get("format")):
+        raise McpError("load_binary returned an invalid target, document or entry point")
+
+    if "get_binary_context" in outputs:
+        context = single("get_binary_context")
+        strategy = context.get("strategy")
+        if (strategy not in ("full", "manifest", "frontier (delegated)")
+                or (report["case_id"] == "system-wc-manifest" and strategy != "manifest")):
+            raise McpError("get_binary_context returned the wrong strategy")
+        delegated = strategy == "frontier (delegated)"
+        summary = context.get("doc_summary") if delegated else context
+        frontier = context.get("frontier") if delegated else {}
+        if not isinstance(summary, dict) or not isinstance(frontier, dict):
+            raise McpError("get_binary_context returned a malformed summary or frontier")
+        ids = [part["doc_id"] for part in (context, summary, frontier) if "doc_id" in part]
+        if not ids or any(type(i) is not int or i != doc["doc_id"] for i in ids):
+            raise McpError("get_binary_context returned a different or missing document ID")
+        if (summary.get("format") != doc["format"] or summary.get("arch") != doc["arch"]
+                or parse_address(summary.get("entry_point")) != entry
+                or type(summary.get("procedure_count")) is not int
+                or summary["procedure_count"] != stats.get("procedure_count")):
+            raise McpError("get_binary_context does not describe the loaded document")
+        segments = context.get("segments")
+    else:
+        rows = outputs.get("get_segments", [])
+        segments = rows[0] if len(rows) == 1 else None
+
+    def maps_entry(segment: Any) -> bool:
+        if not isinstance(segment, dict) or not isinstance(segment.get("permissions"), dict):
+            return False
+        start, size = parse_address(segment.get("start")), segment.get("length")
+        return (start is not None and type(size) is int and start <= entry < start + size
+                and segment["permissions"].get("execute") is True)
+
+    if not isinstance(segments, list) or not any(maps_entry(s) for s in segments):
+        raise McpError("missing an executable segment containing the entry point")
+
+    if "get_imports" in outputs:
+        result = single("get_imports")
+        groups = result.get("groups")
+        if (not isinstance(groups, dict) or type(result.get("total_count")) is not int
+                or result["total_count"] < 1 or result["total_count"] != stats.get("import_count")):
+            raise McpError("get_imports returned inconsistent library groups")
+        names = [
+            item.get("name") for group in groups.values()
+            if isinstance(group, dict) and isinstance(group.get("imports"), list)
+            for item in group["imports"] if isinstance(item, dict)
+        ]
+        if result.get("returned_count") != 1 or len(names) != 1 or not isinstance(names[0], str) or not names[0]:
+            raise McpError("get_imports expected one named import")
+
+    if not strict:
+        return
+    string = single("get_strings")
+    if (not isinstance(string.get("value"), str) or not string["value"]
+            or type(string.get("length")) is not int or string["length"] <= 0
+            or not parse_address(string.get("address"))):
+        raise McpError("get_strings expected a nonempty string and address")
+
+    read = single("read_bytes")
+    data, offset = read.get("hex"), read.get("file_offset")
+    if (parse_address(read.get("address")) != entry or type(offset) is not int or offset < 0
+            or read.get("length") != 16 or read.get("returned_length") != 16 or read.get("requested_length") != 16
+            or read.get("partial") is not False or read.get("document_architecture") != doc["arch"]
+            or not isinstance(data, str) or len(data) != 32 or any(c not in "0123456789abcdefABCDEF" for c in data)):
+        raise McpError("read_bytes expected 16 complete bytes from the entry point")
+
+    # A variable-length decoder may end before the final byte. Every emitted
+    # instruction must still match a contiguous prefix of the independent read.
+    instructions = outputs["disassemble_range"]
+    data = data.lower()
+    consumed = 0
+    for row in instructions:
+        size = row.get("size") if isinstance(row, dict) else None
+        if (type(size) is not int or size <= 0 or consumed + size > 16
+                or parse_address(row.get("address")) != entry + consumed or row.get("file_offset") != offset + consumed
+                or not isinstance(row.get("mnemonic"), str) or not row["mnemonic"]
+                or not isinstance(row.get("bytes"), str)
+                or row["bytes"].lower() != data[2 * consumed:2 * (consumed + size)]):
+            raise McpError("disassemble_range instruction does not match the entry bytes")
+        consumed += size
+    page = next(call["raw_response"]["result"]["structuredContent"] for call in report["calls"]
+                if call["tool"] == "disassemble_range")
+    if (page.get("total_instructions") != len(instructions) or page.get("covered_bytes") != consumed
+            or page.get("partial") is not (consumed < 16)
+            or (consumed < 16 and parse_address(page.get("next_address")) != entry + consumed)):
+        raise McpError("disassemble_range reported inconsistent instruction coverage")
+
+
+def checked_case(report: dict[str, Any], strict: bool) -> tuple[list[Any], list[Any]]:
+    """Require every configured query and probe, but score only the configured answers."""
+    loaded = checked_rows("load_binary", report.get("load_raw_response"), strict)
+    doc_id = find_key(loaded, "doc_id")
+    if type(doc_id) is not int or doc_id <= 0:
+        raise McpError("load_binary did not return a positive document ID")
+    arch = report.get("target_arch")
+    if arch and find_key(loaded, "arch") != arch:
+        raise McpError(f"load_binary architecture differs from the executable ({arch})")
+
+    queries = report.get("expected_calls")
+    if not isinstance(queries, list):
+        raise McpError("missing case query plan")
+    expected = [(query["name"], query["tool"]) for query in queries]
+    if strict:
+        expected.extend((f"strict-{tool.replace('_', '-')}", tool) for tool in
+                        ("get_strings", "read_bytes", "disassemble_range", "close_document"))
+    calls = report.get("calls")
+    if not isinstance(calls, list) or any(not isinstance(call, dict) for call in calls):
+        raise McpError("missing or invalid call list")
+    actual = [(call.get("name"), call.get("tool")) for call in calls]
+    if actual != expected:
+        raise McpError(f"expected calls {expected}, got {actual}")
+
+    answers = []
+    outputs = {"load_binary": loaded}
+    for index, call in enumerate(calls):
+        tool = call["tool"]
+        rows = checked_rows(tool, call.get("raw_response"), strict)
+        outputs[tool] = rows
+        if index < len(queries):
+            if arch and tool == "get_binary_context" and find_key(rows, "arch") != arch:
+                raise McpError(f"get_binary_context architecture differs from the executable ({arch})")
+            answers.extend(rows)
+        elif tool == "close_document" and find_key(rows, "closed") is not True:
+            raise McpError("close_document did not close the document")
+    if report.get("case_id") in BUILTIN_CASES:
+        check_known_results(report, outputs, strict)
+    return loaded, answers if queries else loaded
+
+
 def score_case(report: dict[str, Any], case: dict[str, Any]) -> None:
-    blob = json.dumps(report, sort_keys=True, separators=(",", ":")).lower()
+    report["expected_calls"] = [
+        {"name": call.get("name", call["tool"]), "tool": call["tool"]} for call in case.get("calls", [])
+    ]
+    report.pop("validation_error", None)
+    try:
+        loaded, answers = checked_case(report, report.get("strict", False))
+        blob = compact_json(answers).lower()
+        # A false runtime diagnosis in load_binary still matters, even when
+        # clues must come from the follow-up queries.
+        diagnostics = compact_json(loaded).lower() + blob
+    except (McpError, ValueError) as exc:
+        report["validation_error"] = str(exc)
+        blob = diagnostics = ""
     expected = case.get("expected_clues", [])
     forbidden = case.get("forbidden_clues", [])
     hits = [clue for clue in expected if clue.lower() in blob]
-    forbidden_hits = [clue for clue in forbidden if clue.lower() in blob]
+    forbidden_hits = [clue for clue in forbidden if clue.lower() in diagnostics]
     score = (len(hits) / len(expected)) if expected else 1.0
-    report["score"] = round(score, 3)
+    report["score"] = 0.0 if report.get("validation_error") else round(score, 3)
     report["expected_hits"] = hits
     report["expected_missing"] = [clue for clue in expected if clue not in hits]
     report["forbidden_hits"] = forbidden_hits
     report["passed"] = (
         not report.get("skipped")
+        and not report.get("error")
+        and not report.get("validation_error")
         and report.get("valid_json") is True
         and score >= float(case.get("min_score", 0.0))
         and not forbidden_hits
@@ -572,18 +809,14 @@ def strict_failures(
         if missing_tools:
             failures.append(f"{prefix}: tools/list missing required tools: {', '.join(missing_tools)}")
 
-        tool_entries = [
-            ("load_binary", result.get("load_evidence", {})),
-            *[(call.get("tool", "<unknown>"), call.get("evidence", {})) for call in result.get("calls", [])],
-        ]
-        for tool, evidence in tool_entries:
-            if not evidence.get("has_structuredContent"):
-                failures.append(f"{prefix}: {tool} response missing structuredContent")
-            if not evidence.get("content0_text_json_valid"):
-                failures.append(f"{prefix}: {tool} content[0].text is not valid JSON")
+        try:
+            loaded, answers = checked_case(result, strict=True)
+        except McpError as exc:
+            failures.append(f"{prefix}: {exc}")
+            continue
 
         if result.get("case_id") == "phora-self-context":
-            blob = json.dumps(result, sort_keys=True, separators=(",", ":")).lower()
+            blob = compact_json([loaded, answers]).lower()
             for runtime_label in sorted(STRICT_SELF_FORBIDDEN_RUNTIME_LABELS):
                 if f"\"runtime\":\"{runtime_label}\"" in blob:
                     failures.append(f"{prefix}: false self runtime label detected: {runtime_label}")

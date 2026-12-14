@@ -133,6 +133,9 @@ pub fn build(b: *std.Build) void {
     const verify_native = b.addSystemCommand(&.{ "sh", "scripts/check-native-src.sh", "src" });
     verify_step.dependOn(&verify_native.step);
 
+    const verify_bench_tests = b.addSystemCommand(&.{ "python3", "-B", "scripts/test-bench-phora.py" });
+    verify_step.dependOn(&verify_bench_tests.step);
+
     const verify_bench_dry = b.addSystemCommand(&.{ "python3", "scripts/bench-phora.py", "--dry-run", "--no-build", "--phora" });
     verify_bench_dry.addFileArg2(b.graph.path(.install_bin, "phora"), .{});
     verify_bench_dry.step.dependOn(b.getInstallStep());

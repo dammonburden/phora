@@ -7,7 +7,7 @@
 
 Phora is an MCP-native binary analysis engine for agentic reverse engineering. It loads binaries, builds memory maps, extracts procedures, strings, imports, xrefs, and control-flow evidence, then exposes that evidence through bounded tool calls designed for LLM workflows. Instead of dumping an entire binary into context, Phora helps agents plan, divide, inspect, prove, and resume analysis.
 
-The [7.18.0 release notes](RELEASE.md) cover parallel loading, mapped previews, background indexing and faster repeat queries. Phora is a public preview.
+The [7.18.1 release notes](RELEASE.md) cover restored project data, tag removal and repeat loads. Phora is a public preview.
 
 Phora is released under CC0 1.0 Universal. No rights are reserved. You may copy, modify, distribute, and use it for any purpose, including commercial use, without asking permission.
 
@@ -59,9 +59,9 @@ flowchart TD
 
 ## Build
 
-The [latest packaged release](https://github.com/dammonburden/phora/releases/latest) provides a macOS ARM64 executable and SHA-256 checksums. The 7.18.0 package targets Apple M1 and macOS 15.0. Testing used an M4 running macOS 27.2.1.
+The [latest release](https://github.com/dammonburden/phora/releases/latest) includes native executables for Apple Silicon (`arm64`) and Intel (`x86_64`), source code and SHA-256 checksums. Both executables target macOS 15 or later. See [download verification](RELEASE.md#downloads) for the commands and signing details.
 
-From the extracted macOS ARM64 release folder, run `./phora version` to confirm the version or `./phora serve --stdio` to start the server. Point your MCP client at the extracted executable.
+From the extracted folder, run `./phora version` to confirm the version or `./phora serve --stdio` to start the server. Point your MCP client at the extracted executable.
 
 Build on macOS with [Zig 0.17.1](https://ziglang.org/download/) and the standard shell tools that ship with macOS. Phora uses native Zig code and the Zig standard library. The executable needs no package install, GPU service or persistent cache directory.
 
@@ -69,13 +69,17 @@ Build on macOS with [Zig 0.17.1](https://ziglang.org/download/) and the standard
 zig build
 ```
 
-To build with the release target and a separate cache, use the command below. A fresh cache also helps if Zig reports `NotLibStub` for `phora_zcu.o` when building inside Downloads.
+To reproduce a release target, choose the matching command. An isolated cache also helps if Zig reports `NotLibStub` when building inside Downloads.
 
 ```sh
-zig build -Dtarget=aarch64-macos.15.0 -Dcpu=apple_m1 -j2 --cache-dir "$(mktemp -d)"
+# Apple Silicon
+zig build -Dtarget=aarch64-macos.15.0 -Dcpu=apple_m1 -j2 --cache-dir .zig-cache/arm64
+
+# Intel
+zig build -Dtarget=x86_64-macos.15.0 -Dcpu=baseline -j2 --cache-dir .zig-cache/x86_64
 ```
 
-The release build is configured for a 2 MiB binary budget.
+Each executable has a 2 MiB size limit. Zig signs the Apple Silicon build. Packaging applies an ad hoc signature to a separate copy of the Intel build using the system `codesign` tool.
 
 ## Test
 
@@ -99,7 +103,7 @@ Send these argument objects to the MCP tool `load_binary`. Use local files that 
 
 Batch results follow input order. Check each row's `success` flag. Phora schedules each distinct path once and reuses its result for duplicate rows. A batch sends one pair of list-change notifications when it adds documents, including successful members of a partially loaded archive.
 
-Across requests, an unchanged regular file at the same path reuses an open ID when the load options match. The check uses the file's inode, size, modification time and change time. Changing the file, architecture, base, entry point or indexing mode opens another document. Earlier IDs still refer to the original bytes. Use numeric IDs when basenames collide.
+Across requests, an unchanged regular file at the same path reuses an open ID when the load options match. The check uses the file's inode, size, modification time and change time. Changing the file, architecture, base, entry point or indexing mode opens another document. Earlier IDs still refer to the original bytes. Use numeric IDs when basenames collide. Indexed regular files larger than 50 MiB report `large_binary=true` and `file_size_mb` on the first and subsequent loads.
 
 A ZIP or APK in a batch has its own nested `result.results` array of member outcomes. Each successful native member has a separate ID. Use the returned IDs directly, since concurrent archive expansion can assign them in different orders. Shared-cache loads and expanded archives do not reuse IDs across requests. Keep batch responses below 500,000 bytes. For very large sets, send several smaller arrays and close the documents you finish using.
 
@@ -111,6 +115,12 @@ A ZIP or APK in a batch has its own nested `result.results` array of member outc
 
 **Repeat queries.** The tools `get_binary_context` and `get_remake_frontier` reuse completed results on the same open document. The cache recognizes equivalent argument orders and context modes that select the same output. A hit adds `metadata.cache_hit=true`. Each document can retain four results and up to 512 KiB of keys and payloads. Edits invalidate affected entries. Closing the document clears its cache. Use `save_project` and `load_project` to resume work after a restart.
 
+## Projects and tags
+
+Keep the original file at its saved path so a restored project can read its bytes. Phora verifies the saved image digest when one is present. For PBP files containing ELF, this covers the embedded module. If the project reports that the source has changed, load the source again to refresh its analysis.
+
+Pass `{"op":"remove_tag","address":"0x1000","value":"reviewed"}` in the `operations` array of `annotate` to clear that label at the specified address. This also removes duplicate copies left by older versions. The `applied` count includes valid no-ops such as removing a tag that is already absent.
+
 ## Benchmark Harness
 
 The benchmark scripts use Python 3.8 or newer and its standard library. They talk to Phora through `phora serve --stdio`. The `zig build verify` step checks output equivalence on a small batch. It sets no performance threshold.
@@ -121,7 +131,9 @@ python3 scripts/bench-phora.py --phora ./zig-out/bin/phora
 python3 scripts/bench-phora.py --phora ./zig-out/bin/phora --case system-ls-auto-context --two-agent
 ```
 
-Cases live in `benchmarks/cases.json`. Each case resolves the first available local target, skips cleanly when all target candidates are missing, records JSON validity, latency, MCP/tool errors, and scores expected clues in the returned analysis text.
+Cases live in `benchmarks/cases.json`. The runner selects the first available local target for each case. It checks for expected clues in the answers to the configured queries. A case with no queries uses the load result. Normal runs can skip unavailable targets.
+
+Add `--strict` to require every selected case to run. Strict mode checks the ordered calls, per-row results and agreement between text and structured JSON. For the supplied cases it also checks that the context matches the loaded document and decoded instructions match the bytes at the entry point. Run `python3 scripts/test-bench-phora.py` to exercise the scoring checks in isolation.
 
 The case harness writes local reports under `benchmark-results/`. The throughput harness times an ordered batch, the first and second context requests for each file, and document closure. It rotates the baseline, single-worker and default configurations across fresh stdio sessions. With no paths it uses six small system tools. Use larger representative inputs for a useful speed comparison.
 

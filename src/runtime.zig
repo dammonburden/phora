@@ -1,6 +1,6 @@
 const std = @import("std");
 
-pub const version = "7.18.0";
+pub const version = "7.18.1";
 
 pub fn awakeMillis(io: std.Io) i64 {
     return std.Io.Timestamp.now(io, .awake).toMilliseconds();

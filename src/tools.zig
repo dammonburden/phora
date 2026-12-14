@@ -2004,7 +2004,7 @@ fn getSectName(data: []const u8, offset: usize) []const u8 {
     return name_bytes[0..name_len];
 }
 
-fn detectFormat(data: []const u8) types.BinaryFormat {
+pub fn detectFormat(data: []const u8) types.BinaryFormat {
     if (macho.isMacho(data)) return .macho;
     if (elf_loader.isElf(data)) return .elf;
     if (pe_loader.isPe(data)) return .pe;
@@ -2041,7 +2041,17 @@ fn parseArchString(s: []const u8) ?types.Arch {
     return null;
 }
 
-/// Create a single synthetic "raw" segment spanning the entire file for raw-format
+/// Section 6 (DATA.PSP) ends at DATA.PSAR or EOF. Some writers leave
+/// the final offset zero or repeat the start when DATA.PSAR is absent.
+pub fn pbpModule(data: []const u8) ?[]const u8 {
+    if (data.len < 40 or !std.mem.startsWith(u8, data, "\x00PBP")) return null;
+    const begin = std.mem.readInt(u32, data[32..36], .little);
+    const next = std.mem.readInt(u32, data[36..40], .little);
+    const end = if (next == 0 or next == begin) data.len else next;
+    if (begin < 40 or begin >= end or end > data.len) return null;
+    return data[begin..end];
+}
+
 /// v7.8.4: when a PBP container's embedded module isn't ELF (it's an encrypted
 /// PSP module — `~PSP` or `PSAR` magic), the load technically succeeds but
 /// yields a degenerate doc (0 procs / 0 segments / 0 imports). Return a
@@ -2058,8 +2068,7 @@ fn pbpEncryptedHint(blob: []const u8) ?[]const u8 {
     return null;
 }
 
-/// documents. This makes get_segments, read_bytes, and analyze_addresses all work
-/// with the same mental model as formatted binaries — no need for special-case logic.
+/// Give raw files a single segment so byte reads use the same mapping as other formats.
 fn synthesizeRawSegment(allocator: Allocator, doc: *types.Document, data: []const u8) !void {
     const sections = try allocator.alloc(types.Section, 1);
     errdefer allocator.free(sections);
@@ -2126,7 +2135,7 @@ fn finalizeRawDocument(
 ///   0x18: t_addr (load base, u32 LE)
 ///   0x1C: t_size (code size, u32 LE)
 /// Code starts at file offset 0x800.
-fn synthesizePsxExeSegments(
+pub fn synthesizePsxExeSegments(
     allocator: Allocator,
     doc: *types.Document,
     data: []const u8,
@@ -4011,6 +4020,26 @@ const LoadOutcome = struct {
     fn ok(payload: []const u8) LoadOutcome {
         return .{ .result = payload };
     }
+
+    // An indexed document reports the size of the original regular file,
+    // even when the mapped image spans only part of that file. Metadata and
+    // pending previews have their own exact byte counts.
+    fn document(a: Allocator, entry: *const DocumentEntry, batch_reuse: bool) !LoadOutcome {
+        const body = try json.serializeDocumentInfo(a, entry.doc);
+        const mib = 1024 * 1024;
+        const size = if (entry.source) |source| source.size else 0;
+        const large = !entry.doc.mapped_only and size > 50 * mib;
+        if (!large and !batch_reuse) return .ok(body);
+        defer a.free(body);
+
+        const prefix = body[0 .. body.len - 1];
+        const marker = if (batch_reuse) ",\"already_loaded\":true" else "";
+        const result = if (large)
+            try a.print("{s},\"large_binary\":true,\"file_size_mb\":{d}{s}}}", .{ prefix, size / mib, marker })
+        else
+            try a.print("{s}{s}}}", .{ prefix, marker });
+        return .{ .result = result, .already_loaded = batch_reuse };
+    }
 };
 
 fn handleLoadBinary(ctx: ToolContext, params: std.json.Value) ToolError!ToolResult {
@@ -4321,12 +4350,7 @@ fn existingLoad(ctx: ToolContext, path: []const u8, identity: SourceIdentity, ba
     if (store.sources.get(key)) |entry| {
         // The lifetime lock protects the entry while the response is built.
         store.mutex.unlock(ctx.io);
-        const payload = try json.serializeDocumentInfo(ctx.allocator, entry.doc);
-        if (!batch) return LoadOutcome.ok(payload);
-        return .{
-            .result = try ctx.allocator.print("{s},\"already_loaded\":true}}", .{payload[0 .. payload.len - 1]}),
-            .already_loaded = true,
-        };
+        return try LoadOutcome.document(ctx.allocator, entry, batch);
     }
     defer store.mutex.unlock(ctx.io);
     if (mode == .metadata) return null;
@@ -4362,17 +4386,11 @@ fn parseOwned(ctx: ToolContext, id: u64, path: []const u8, data: []const u8, opt
         .pe => entry.doc = pe_loader.parse(a, id, path, data, opts) catch |err|
             return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidPe,
         .zip => {},
-        .pbp => if (data.len >= 40) {
-            const begin = std.mem.readInt(u32, data[0x20..0x24], .little);
-            const end_raw = std.mem.readInt(u32, data[0x24..0x28], .little);
-            const end = if (end_raw > begin) end_raw else data.len;
-            if (begin < end and end <= data.len) {
-                const image = data[begin..end];
-                if (elf_loader.isElf(image)) {
-                    entry.doc = elf_loader.parse(a, id, path, image, opts) catch |err|
-                        return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidElf;
-                } else entry.doc.note = pbpEncryptedHint(image);
-            }
+        .pbp => if (pbpModule(data)) |image| {
+            if (elf_loader.isElf(image)) {
+                entry.doc = elf_loader.parse(a, id, path, image, opts) catch |err|
+                    return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidElf;
+            } else entry.doc.note = pbpEncryptedHint(image);
         },
         .psx_exe => {
             try synthesizePsxExeSegments(a, &entry.doc, data);
@@ -4485,13 +4503,7 @@ fn doLoad(ctx: ToolContext, path: []const u8, params: std.json.Value, reserved_i
         }
         return err;
     };
-    const body = try json.serializeDocumentInfo(ctx.allocator, entry.doc);
-    if (identity) |src| {
-        if (src.size > 50 * 1024 * 1024) {
-            return .ok(try ctx.allocator.print("{s},\"large_binary\":true,\"file_size_mb\":{d}}}", .{ body[0 .. body.len - 1], src.size / (1024 * 1024) }));
-        }
-    }
-    return .ok(body);
+    return LoadOutcome.document(ctx.allocator, entry, false);
 }
 
 /// Consume the member's storage, including on failure. A stored member owns
@@ -4680,17 +4692,7 @@ fn teardownDocumentEntry(store_alloc: Allocator, entry: *DocumentEntry) void {
         ci.deinit();
     }
     entry.db.deinit();
-    // Free segments[].sections then segments[] — these are toOwnedSlice'd from
-    // loader-internal ArrayLists, so Document.deinit doesn't free them.
-    for (entry.doc.segments) |seg| {
-        if (seg.sections.len > 0) {
-            store_alloc.free(seg.sections);
-        }
-    }
-    if (entry.doc.segments.len > 0) {
-        store_alloc.free(entry.doc.segments);
-    }
-    entry.doc.deinit();
+    entry.doc.deinitWithSegments();
     if (entry.owns_data) store_alloc.free(entry.backing orelse entry.doc.data);
     if (entry.owns_path and entry.doc.path.len > 0) {
         store_alloc.free(@constCast(entry.doc.path));
@@ -7182,67 +7184,30 @@ fn handleAnnotate(ctx: ToolContext, params: std.json.Value) ToolError!ToolResult
 
     // Copy anything that outlives the request before changing the database.
     // A name on a rebased view must survive that view being closed.
-    const session = try entry.keep().dupe(u8, ctx.session_id);
+    var session: ?[]const u8 = null;
     var names: u32 = 0;
     for (ops.items) |*op| {
+        if (op.op_type == .remove_tag) continue;
+        if (session == null) session = try entry.keep().dupe(u8, ctx.session_id);
         if (op.op_type == .set_name) names += 1;
         const owner = if (op.op_type == .set_name) eff.entry else entry;
         op.value = try owner.keep().dupe(u8, op.value);
     }
     if (names != 0) try eff.db.symbols.ensureUnusedCapacity(names);
 
-    // Appends can be rolled back in reverse order, including multiple writes
-    // at the same address. Publish names only after every append succeeds.
-    const now = runtime.awakeMillis(ctx.io);
-    const revision = entry.db.snapshot_id;
-    for (ops.items, 0..) |op, index| {
-        const kind: types.AnnotationKind = switch (op.op_type) {
-            .set_name => .name,
-            .set_comment => .comment,
-            .add_tag, .remove_tag => .tag,
-            .set_type => .type_override,
-        };
-        entry.db.addAnnotation(.{
-            .address = op.address,
-            .kind = kind,
-            .value = op.value,
-            .session_id = session,
-            .timestamp = now,
-        }) catch {
-            if (entry.db.annotations.getPtr(op.address)) |list| {
-                if (list.items.len == 0) {
-                    list.deinit();
-                    _ = entry.db.annotations.remove(op.address);
-                }
-            }
-            var i = index;
-            while (i != 0) {
-                i -= 1;
-                const addr = ops.items[i].address;
-                const list = entry.db.annotations.getPtr(addr).?;
-                _ = list.pop();
-                if (list.items.len == 0) {
-                    list.deinit();
-                    _ = entry.db.annotations.remove(addr);
-                }
-            }
-            entry.db.snapshot_id = revision;
-            return ToolError.OutOfMemory;
-        };
-    }
+    // Allocate the response before committing. Missing tags are valid no-ops.
+    const resp = json.successResponse(
+        ctx.allocator,
+        "annotate",
+        try ctx.allocator.print("{{\"applied\":{d}}}", .{ops.items.len}),
+        timestampMs(ctx.io) - start,
+    ) catch return ToolError.OutOfMemory;
+    try entry.db.applyAnnotations(ctx.allocator, ops.items, session orelse "", runtime.awakeMillis(ctx.io));
     for (ops.items) |op| {
         if (op.op_type != .set_name) continue;
         eff.db.symbols.putAssumeCapacity(removeRebaseDelta(op.address, eff.delta), op.value);
     }
     if (names != 0 and is_rebased) eff.db.snapshot_id +%= 1;
-
-    const elapsed = timestampMs(ctx.io) - start;
-    const resp = json.successResponse(
-        ctx.allocator,
-        "annotate",
-        ctx.allocator.print("{{\"applied\":{d}}}", .{ops.items.len}) catch "{\"applied\":0}",
-        elapsed,
-    ) catch return ToolError.OutOfMemory;
     return .{ .json_response = resp };
 }
 
@@ -7495,12 +7460,7 @@ fn handleLoadProject(ctx: ToolContext, params: std.json.Value) ToolError!ToolRes
         return .{ .json_response = resp, .is_error = true };
     }
 
-    // v7.15.0 B1: doc/db/path/data live on store_alloc so the doc survives
-    // arena teardown. Note: this handler reads many fields out of the parsed
-    // JSON (which still lives in the request arena) and stores them as direct
-    // slices on the doc — those are tracked separately in pass 2 / via deep
-    // copy where needed. For pass 1 the critical fix is the entry+db+data
-    // ownership.
+    // The store owns the source file and the strings retained after this request.
     const store_alloc = ctx.store.allocator;
     const doc_id = ctx.store.nextId();
     const entry = store_alloc.create(DocumentEntry) catch return ToolError.OutOfMemory;
@@ -7524,6 +7484,20 @@ fn handleLoadProject(ctx: ToolContext, params: std.json.Value) ToolError!ToolRes
     } else |_| {
         reload_warning = "original binary not found at saved path; disassembly unavailable";
     }
+    // Saved ELF offsets and the digest are relative to DATA.PSP, even in
+    // older projects. Re-read the header so a repacked PBP still works.
+    // Keep the entire allocation for teardown, including on invalid input.
+    const format = std.meta.stringToEnum(types.BinaryFormat, getString(root, "format") orelse "") orelse .raw;
+    const backing = binary_data;
+    if (format == .elf and std.mem.startsWith(u8, backing, "\x00PBP")) {
+        const image = pbpModule(backing) orelse &.{};
+        if (elf_loader.isElf(image)) {
+            binary_data = image;
+        } else {
+            binary_data = &.{};
+            reload_warning = "source binary has changed since save; embedded ELF is unavailable. Use load_binary to refresh analysis.";
+        }
+    }
     var source_matches = false;
     if (getString(root, "source_sha256")) |saved_digest| {
         var digest: [32]u8 = undefined;
@@ -7535,6 +7509,7 @@ fn handleLoadProject(ctx: ToolContext, params: std.json.Value) ToolError!ToolRes
     }
     entry.* = .{
         .doc = types.Document.init(store_alloc, doc_id, orig_path, binary_data),
+        .backing = backing,
         .db = Database.init(store_alloc, ctx.io),
         .project_strings = std.heap.ArenaAllocator.init(store_alloc),
     };
@@ -7545,13 +7520,8 @@ fn handleLoadProject(ctx: ToolContext, params: std.json.Value) ToolError!ToolRes
     const keep_arena = &entry.project_strings.?;
     const keep = keep_arena.allocator();
 
-    // Restore format and arch
-    if (getString(root, "format")) |fmt| {
-        if (eql(fmt, "macho")) entry.doc.format = .macho else if (eql(fmt, "elf")) entry.doc.format = .elf else if (eql(fmt, "pe")) entry.doc.format = .pe else if (eql(fmt, "pbp")) entry.doc.format = .pbp;
-    }
-    if (getString(root, "arch")) |arch| {
-        if (eql(arch, "arm64")) entry.doc.arch = .arm64 else if (eql(arch, "x86_64")) entry.doc.arch = .x86_64 else if (eql(arch, "arm32")) entry.doc.arch = .arm32 else if (eql(arch, "x86")) entry.doc.arch = .x86 else if (eql(arch, "mips32")) entry.doc.arch = .mips32;
-    }
+    entry.doc.format = format;
+    entry.doc.arch = std.meta.stringToEnum(types.Arch, getString(root, "arch") orelse "") orelse .arm64;
     entry.doc.entry_point = getU64(root, "entry_point") orelse 0;
     entry.doc.gp_value = if (getInt(root, "gp_value")) |g| @as(?u64, @bitCast(g)) else null;
 
@@ -16446,4 +16416,47 @@ test "load options reject misplaced and unsupported overrides before loading" {
     try std.testing.expectEqual(types.Arch.arm64, opts.arch.?);
     try std.testing.expectEqual(@as(u64, 4096), opts.base.?);
     try std.testing.expectEqual(@as(u64, 4100), opts.entry.?);
+}
+
+test "indexed file size survives single and batch reuse without changing previews" {
+    const t = std.testing;
+    const mib = 1024 * 1024;
+    const cases = [_]struct { size: u64, mb: ?u64 = null, mapped: bool = false }{
+        .{ .size = 50 * mib },
+        .{ .size = 50 * mib + 1, .mb = 50 },
+        .{ .size = 51 * mib + 7, .mb = 51 },
+        .{ .size = 51 * mib, .mapped = true },
+    };
+    const now = std.Io.Timestamp.now(t.io, .real);
+    for (cases) |case| {
+        // A tiny view with a synthetic source size exercises the threshold
+        // without allocating a large file in every test run.
+        const source = SourceIdentity{ .inode = 1, .size = case.size, .mtime = now, .ctime = now, .options = .{} };
+        var entry = DocumentEntry{
+            .doc = types.Document.init(t.allocator, 1, "sample", "view"),
+            .db = Database.init(t.allocator, t.io),
+            .source = source,
+        };
+        defer entry.doc.deinit();
+        defer entry.db.deinit();
+        entry.doc.mapped_only = case.mapped;
+        var store = DocumentStore.init(t.allocator, t.io);
+        defer store.deinit();
+        try store.put(&entry);
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const ctx = ToolContext{ .io = t.io, .store = &store, .session_id = "", .allocator = arena.allocator() };
+        const mode: LoadMode = if (case.mapped) .metadata else .full;
+        const fresh = try LoadOutcome.document(ctx.allocator, &entry, false);
+        for ([_]bool{ false, true }) |batch| {
+            const reused = (try existingLoad(ctx, entry.doc.path, source, batch, mode)) orelse return error.ExpectedReuse;
+            if (!batch) try t.expectEqualStrings(fresh.result.?, reused.result.?);
+            try t.expectEqual(batch, reused.already_loaded);
+            const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, reused.result.?, .{});
+            defer parsed.deinit();
+            try t.expectEqual(case.mb, getU64(parsed.value, "file_size_mb"));
+            try t.expectEqual(@as(?bool, if (case.mb != null) true else null), getBool(parsed.value, "large_binary"));
+            try t.expectEqual(@as(?bool, if (batch) true else null), getBool(parsed.value, "already_loaded"));
+        }
+    }
 }

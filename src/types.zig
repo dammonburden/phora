@@ -326,6 +326,16 @@ pub const Document = struct {
         };
     }
 
+    /// A loaded document owns its segment and section arrays. In-memory
+    /// documents with borrowed arrays continue to use deinit().
+    pub fn deinitWithSegments(self: *Document) void {
+        const allocator = self.procedures.allocator;
+        for (self.segments) |seg| allocator.free(seg.sections);
+        allocator.free(self.segments);
+        self.segments = &.{};
+        self.deinit();
+    }
+
     pub fn deinit(self: *Document) void {
         self.procedures.allocator.free(self.needed_libs);
         self.needed_libs = &.{};

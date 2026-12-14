@@ -362,15 +362,15 @@ fn cmdAnalyze(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
     defer allocator.free(data);
 
     // Detect format and load via appropriate loader
-    const format = detectFormat(data);
+    const format = tools.detectFormat(data);
     var doc = loadBinary(allocator, path, data, format) catch |err| {
         try stderr.print("Error: failed to parse '{s}': {s}\n", .{ path, @errorName(err) });
         std.process.exit(1);
     };
-    defer doc.deinit();
+    defer doc.deinitWithSegments();
 
     // Run unified analysis pipeline (lean mode — no instruction storage for CLI)
-    var result = pipeline.analyzeLean(allocator, io, &doc, data) catch {
+    var result = pipeline.analyzeLean(allocator, io, &doc, doc.data) catch {
         try stderr.print("Error: analysis failed for '{s}'\n", .{path});
         std.process.exit(1);
     };
@@ -454,7 +454,7 @@ fn cmdInfo(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
     defer allocator.free(data);
 
     // Detect format and load via appropriate loader
-    const format = detectFormat(data);
+    const format = tools.detectFormat(data);
     var doc = loadBinary(allocator, path, data, format) catch {
         // Fallback to basic info if loader fails
         try stdout.print("Phora Binary Info\n", .{});
@@ -467,7 +467,7 @@ fn cmdInfo(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
         }
         return;
     };
-    defer doc.deinit();
+    defer doc.deinitWithSegments();
 
     try stdout.print("Phora Binary Info\n", .{});
     try stdout.print("====================\n", .{});
@@ -571,16 +571,6 @@ fn printUsage(io: std.Io) void {
     , .{}) catch {};
 }
 
-/// Detect binary format from magic bytes.
-fn detectFormat(data: []const u8) types.BinaryFormat {
-    if (macho.isMacho(data)) return .macho;
-    if (elf.isElf(data)) return .elf;
-    if (pe.isPe(data)) return .pe;
-    if (data.len >= 4 and data[0] == 'P' and data[1] == 'K' and data[2] == 0x03 and data[3] == 0x04) return .zip;
-    if (data.len >= 40 and data[0] == 0x00 and data[1] == 'P' and data[2] == 'B' and data[3] == 'P') return .pbp;
-    return .raw;
-}
-
 /// Load a binary via the appropriate format-specific loader.
 fn loadBinary(allocator: std.mem.Allocator, path: []const u8, data: []const u8, format: types.BinaryFormat) !types.Document {
     const opts = types.LoadOptions{};
@@ -594,19 +584,7 @@ fn loadBinary(allocator: std.mem.Allocator, path: []const u8, data: []const u8, 
             return doc;
         },
         .pbp => {
-            // PBP container: extract ELF from section 6 (DATA.PSP)
-            // Header: magic(4) + version(4) + 8 section offsets (8 * 4 = 32 bytes)
-            // Offsets: [0]=PARAM.SFO [1]=ICON0 [2]=ICON1 [3]=PIC0 [4]=PIC1
-            //          [5]=SND0.AT3 [6]=DATA.PSP [7]=DATA.PSAR
-            if (data.len < 40) return error.InvalidFormat;
-            const elf_offset = std.mem.readInt(u32, data[32..36], .little); // offset[6] = DATA.PSP
-            const raw_end = std.mem.readInt(u32, data[36..40], .little); // offset[7] = DATA.PSAR
-            // When DATA.PSP and DATA.PSAR share the same offset, DATA.PSP is
-            // zero-length in the header but the actual content extends to EOF.
-            const elf_end = if (raw_end > elf_offset) raw_end else @as(u32, @intCast(@min(data.len, std.math.maxInt(u32))));
-            if (elf_offset >= elf_end or elf_end > data.len) return error.InvalidFormat;
-            const elf_data = data[elf_offset..elf_end];
-            // Check if extracted data is actually ELF
+            const elf_data = tools.pbpModule(data) orelse return error.InvalidFormat;
             if (elf.isElf(elf_data)) {
                 return elf.parse(allocator, 1, path, elf_data, opts) catch |e| return @as(anyerror, e);
             }
@@ -616,10 +594,9 @@ fn loadBinary(allocator: std.mem.Allocator, path: []const u8, data: []const u8, 
             return doc;
         },
         .psx_exe => {
-            // PSX-EXE (PlayStation 1) — handled in detail by tools.zig load_binary
-            // path. CLI analyze path keeps a minimal raw-style fallback.
             var doc = types.Document.init(allocator, 1, path, data);
             doc.format = .psx_exe;
+            try tools.synthesizePsxExeSegments(allocator, &doc, data);
             return doc;
         },
         .raw => {

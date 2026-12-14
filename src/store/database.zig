@@ -561,6 +561,72 @@ pub const Database = struct {
         self.snapshot_id += 1;
     }
 
+    /// The caller holds the write lock and owns retained values and session IDs.
+    /// Reserve every append before the first removal so an allocation failure
+    /// cannot commit part of a mixed batch.
+    pub fn applyAnnotations(
+        self: *Database,
+        scratch: std.mem.Allocator,
+        ops: []const types.AnnotateOp,
+        session_id: []const u8,
+        timestamp: i64,
+    ) !void {
+        var additions = std.AutoHashMap(u64, usize).init(scratch);
+        defer additions.deinit();
+        for (ops) |op| {
+            if (op.op_type == .remove_tag) continue;
+            const count = try additions.getOrPut(op.address);
+            if (!count.found_existing) count.value_ptr.* = 0;
+            count.value_ptr.* += 1;
+        }
+
+        // Empty lists may be needed by a later add at the same address.
+        // Reclaim them on exit, including any created during a failed reserve.
+        defer for (ops) |op| {
+            const list = self.annotations.getPtr(op.address) orelse continue;
+            if (list.items.len != 0) continue;
+            list.deinit();
+            _ = self.annotations.remove(op.address);
+        };
+        var it = additions.iterator();
+        while (it.next()) |count| {
+            const slot = try self.annotations.getOrPut(count.key_ptr.*);
+            if (!slot.found_existing) slot.value_ptr.* = std.array_list.Managed(types.Annotation).init(self.allocator);
+            try slot.value_ptr.ensureUnusedCapacity(count.value_ptr.*);
+        }
+
+        for (ops) |op| {
+            if (op.op_type == .remove_tag) {
+                const list = self.annotations.getPtr(op.address) orelse continue;
+                // Older projects can contain duplicate tags. Keep the original
+                // order of every other annotation, including same-text comments.
+                var kept: usize = 0;
+                for (list.items, 0..) |ann, i| {
+                    if (ann.kind == .tag and std.mem.eql(u8, ann.value, op.value)) continue;
+                    if (kept != i) list.items[kept] = ann;
+                    kept += 1;
+                }
+                if (kept == list.items.len) continue;
+                list.shrinkRetainingCapacity(kept);
+            } else {
+                self.annotations.getPtr(op.address).?.appendAssumeCapacity(.{
+                    .address = op.address,
+                    .kind = switch (op.op_type) {
+                        .set_name => .name,
+                        .set_comment => .comment,
+                        .add_tag => .tag,
+                        .set_type => .type_override,
+                        .remove_tag => unreachable,
+                    },
+                    .value = op.value,
+                    .session_id = session_id,
+                    .timestamp = timestamp,
+                });
+            }
+            self.snapshot_id += 1;
+        }
+    }
+
     pub fn getAnnotations(self: *const Database, address: u64) []const types.Annotation {
         if (self.annotations.get(address)) |list| {
             return list.items;
@@ -1082,6 +1148,33 @@ test "database stats" {
     try std.testing.expectEqual(@as(u32, 1), stats.procedure_count);
     try std.testing.expectEqual(@as(u32, 1), stats.string_count);
     try std.testing.expectEqual(@as(u32, 1), stats.import_count);
+}
+
+fn mixedAnnotationsTest(a: std.mem.Allocator) !void {
+    var db = Database.init(a, std.testing.io);
+    defer db.deinit();
+    try db.addAnnotation(.{ .address = 1, .kind = .tag, .value = "old", .session_id = "restored", .timestamp = 1 });
+    const snapshot = db.getSnapshotId();
+    db.applyAnnotations(a, &.{
+        .{ .op_type = .remove_tag, .address = 1, .value = "old" },
+        .{ .op_type = .add_tag, .address = 2, .value = "new" },
+        .{ .op_type = .add_tag, .address = 1, .value = "old" },
+        .{ .op_type = .add_tag, .address = 3, .value = "transient" },
+        .{ .op_type = .remove_tag, .address = 3, .value = "transient" },
+    }, "current", 2) catch |err| {
+        try std.testing.expectEqual(snapshot, db.getSnapshotId());
+        try std.testing.expectEqual(@as(u32, 1), db.annotations.count());
+        try std.testing.expectEqualStrings("restored", db.getAnnotations(1)[0].session_id);
+        return err;
+    };
+    try std.testing.expectEqual(@as(usize, 1), db.getAnnotations(1).len);
+    try std.testing.expectEqualStrings("current", db.getAnnotations(1)[0].session_id);
+    try std.testing.expectEqualStrings("new", db.getAnnotations(2)[0].value);
+    try std.testing.expect(!db.annotations.contains(3));
+}
+
+test "annotation tags: mixed edits preserve order and roll back on allocation failure" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, mixedAnnotationsTest, .{});
 }
 
 fn cfgCacheOwnershipTest(a: std.mem.Allocator) !void {

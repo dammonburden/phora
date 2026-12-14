@@ -22,7 +22,7 @@ args = parser.parse_args()
 # releasing them. A new scratch file under src/ must never ship by extension.
 files = set("""
     .gitattributes .gitignore .mcp.example.json LICENSE README.md RELEASE.md SECURITY.md build.zig
-    benchmarks/cases.json scripts/bench-phora.py scripts/bench-throughput.py
+    benchmarks/cases.json scripts/bench-phora.py scripts/bench-throughput.py scripts/test-bench-phora.py
     scripts/check-binary-size.sh scripts/check-native-src.sh
     scripts/github-safe-audit.sh scripts/github-safe-publish.sh scripts/test-github-safe-publish.sh
 """.split())

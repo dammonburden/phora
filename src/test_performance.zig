@@ -196,6 +196,58 @@ test "load performance: context lifetime, key ordering, annotations and parent r
     try t.expectEqual(@as(usize, 0), store.documents.count());
 }
 
+test "annotation tags: exact removal invalidates context and survives project reload" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "tags.bin", .data = &bytes });
+    const path = try tmp.dir.realPathFileAlloc(t.io, "tags.bin", a);
+    const project = try a.print("{s}.phora", .{path});
+    var store = Store.init(t.allocator, t.io);
+    defer store.deinit();
+    const doc = id(try call(a, &store, "load_binary", .{ .path = path, .options = opts }));
+    const db = &store.get(doc).?.db;
+    const tag = .{ .op = "add_tag", .address = 4096, .value = "check" };
+    const untag = .{ .op = "remove_tag", .address = 4096, .value = "check" };
+    _ = try call(a, &store, "annotate", .{ .doc_id = doc, .operations = .{
+        tag,
+        .{ .op = "set_comment", .address = 4096, .value = "check" },
+        .{ .op = "tag", .address = 4096, .value = "Check" },
+        tag,
+        .{ .op = "tag", .address = 4100, .value = "check" },
+    } });
+    const ctx = .{ .doc_id = doc, .mode = "manifest" };
+    const method = "get_binary_context";
+    _ = try call(a, &store, method, ctx);
+    try t.expect(hit(try request(a, &store, method, ctx, false)));
+    _ = try request(a, &store, "annotate", .{ .doc_id = doc, .operations = .{
+        untag, .{ .op = "tag", .address = 0, .value = "invalid" },
+    } }, true);
+    try t.expectEqual(@as(usize, 4), db.getAnnotations(4096).len);
+    try t.expect(hit(try request(a, &store, method, ctx, false)));
+
+    const result = try call(a, &store, "annotate", .{ .doc_id = doc, .operations = .{untag} });
+    try t.expectEqual(@as(i64, 1), result.object.get("applied").?.integer);
+    try t.expect(!hit(try request(a, &store, method, ctx, false)));
+    _ = try call(a, &store, "annotate", .{ .doc_id = doc, .operations = .{
+        .{ .op = "untag", .address = 4096, .value = "check" },
+    } });
+    try t.expect(hit(try request(a, &store, method, ctx, false)));
+
+    _ = try call(a, &store, "save_project", .{ .doc_id = doc, .path = project });
+    _ = try call(a, &store, "close_document", .{ .doc_id = doc });
+    const restored = id(try call(a, &store, "load_project", .{ .path = project }));
+    const saved = &store.get(restored).?.db;
+    const left = saved.getAnnotations(4096);
+    try t.expectEqual(@as(usize, 2), left.len);
+    try t.expect(left[0].kind == .comment and left[1].kind == .tag);
+    try t.expectEqualStrings("check", left[0].value);
+    try t.expectEqualStrings("Check", left[1].value);
+    try t.expectEqualStrings("check", saved.getAnnotations(4100)[0].value);
+}
+
 test "load performance: batch name collisions use numeric IDs independent of worker order" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
